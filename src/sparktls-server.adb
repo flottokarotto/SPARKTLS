@@ -58,7 +58,7 @@ is
      Post =>
        S.State = Error_State
        and then S.Last_Error = Err
-       and then not Has_Plaintext (S)
+       and then not Has_Plaintext (S) and then Error_State_Scrubbed (S)
        and then S.Role = S.Role'Old
        and then Result in Has_Output | Error_Alert
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
@@ -66,9 +66,8 @@ is
    is
       Dummy : N32;
    begin
-      null; -- debug removed
-      Enter_Error_State (S, Err);
       Abort_Flight (S);
+      Enter_Error_State (S, Err);
       Records.Build_Plaintext_Alert
         (Level     => 2,  --  fatal
          Desc      => Alert_Desc (Err),
@@ -94,7 +93,7 @@ is
      Pre  => S.State not in Idle | Closed | Closing | Error_State,
      Post =>
        S.State = Error_State
-       and then not Has_Plaintext (S)
+       and then not Has_Plaintext (S) and then Error_State_Scrubbed (S)
        and then Result in Has_Output | Error_Alert
        and then S.Role = S.Role'Old
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
@@ -154,20 +153,6 @@ is
    end Configure;
 
 
-   --  Isolate key/ticket/HC scrubbing from Advance_Server_Non_Handshake and
-   --  Server.Advance so heavy array-zeroing axioms do not enter Connected/Closing
-   --  policy proofs.
-   procedure Close_Drained_Error_Session (S : in out Session)
-   with
-     Pre  => S.State = Error_State,
-     Post => S.State = Closed and then Session_Security_Invariant (S)
-   is
-   begin
-      Sanitize_Keys (S);
-      Scrub_Ticket_Secrets (S);
-      Set_State (S, Closed);
-   end Close_Drained_Error_Session;
-
    procedure Close_Completed_Shutdown_Session (S : in out Session)
    with
      Pre  => S.State = Closing and then Session_Security_Invariant (S),
@@ -200,13 +185,16 @@ is
    procedure Release_Error_Slot
      (S : in out Server_Session; Pool : in out Handshake_Pool; Slot : Slot_Index)
    with
-     Pre  => S.State = Error_State and then Slot <= Pool.Size,
-     Post => S.State = Error_State and then not Has_Plaintext (S)
+     Pre  =>
+       S.State = Error_State
+       and then Error_State_Scrubbed (S)
+       and then Slot <= Pool.Size,
+     Post =>
+       S.State = Error_State
+       and then not Has_Plaintext (S)
+       and then Error_State_Scrubbed (S)
    is
    begin
-      Sanitize_Keys (S);
-      Scrub_Ticket_Secrets (S);
-      Scrub_Handshake_Context (S.HC);
       SPARKTLS.HS_Pool.Release (Pool, Slot);
       S.Slot := No_Slot;
    end Release_Error_Slot;
@@ -241,6 +229,7 @@ is
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if S.State'Old in Closed | Error_State then S.State = S.State'Old)
        and then (if not Handled
                  then
                    S.State = S.State'Old
@@ -321,12 +310,12 @@ is
             end if;
 
          when Error_State =>
-            if Output_Pending (S) > 0 then
-               Result := Has_Output;
-            else
-               Close_Drained_Error_Session (S);
-               Result := Error_Alert;
-            end if;
+            --  Terminal absorption (matches Client): Error_State never reverts
+            --  to Closed; drain any queued alert, discard late input, and report
+            --  Error_Alert idempotently.
+            S.Input.Read_Pos := 0;
+            S.Input.Write_Pos := 0;
+            Result := (if Output_Pending (S) > 0 then Has_Output else Error_Alert);
 
          when Closed      =>
             --  Terminal, and reaching it again is normal: a peer may still
@@ -549,11 +538,12 @@ is
       Candidate_Version : in TLS_Version;
       Candidate_12      : in Supported_Suite;
       Result            : out Action) is
-      Eff_12 : Supported_Suite := Candidate_12;
+      Eff_12     : Supported_Suite := Candidate_12;
+      SNI_Picked : Boolean := False;
    begin
       --  RFC 6066 3 + RFC 8446 4.4.2.4: SNI-based certificate
       --  selection. A null callback result means "no match"; use the
-      --  default identity already in S.HC.Cfg.Local.
+      --  default identity already in S.HC.Cfg.Local (or Identities below).
       if S.HC.Cfg.Select_Identity /= null and then S.HC.Peer_SNI.Len > 0 then
          declare
             Picked : constant Maybe_Identity_Access :=
@@ -575,6 +565,7 @@ is
                                     else Is_PQ_Signing_Algo (Picked.Sign_Algo)))
                then
                   S.HC.Cfg.Local := Valid_Identity_Access (Picked);
+                  SNI_Picked := True;
                else
                   Send_Alert_And_Error (S, Handshake_Failure, Result);
                   return;
@@ -586,11 +577,28 @@ is
          pragma Assert (S.HC.Legacy_Session_ID_Len in 0 .. 32);
       end if;
 
-      --  Identity set (Config.Identities): the first entry the client can
-      --  use wins, the default identity (Local) is tried last. See
-      --  Identity_Fits for the rules. For TLS 1.2 the chosen identity also
-      --  fixes the cipher-suite family, so Eff_12 replaces Candidate_12.
-      if S.HC.Cfg.Identities /= null then
+      --  TLS-M3: When Select_Identity picked an SNI-specific identity, do NOT
+      --  overwrite it with Config.Identities. For TLS 1.2, still re-derive
+      --  Eff_12 for the SNI-picked identity so its key family matches the suite.
+      if SNI_Picked then
+         if Candidate_Version = TLS_1_2 or else S.HC.Cfg.Versions = TLS_1_2_Only then
+            declare
+               Found : Boolean := False;
+               Suite : Supported_Suite := Suite_None;
+            begin
+               Identity_Fits (S.HC, Candidate_Version, S.HC.Cfg.Local.all, Found, Suite);
+               if not Found then
+                  Send_Alert_And_Error (S, Handshake_Failure, Result);
+                  return;
+               end if;
+               Eff_12 := Suite;
+            end;
+         end if;
+      elsif S.HC.Cfg.Identities /= null then
+         --  Identity set (Config.Identities): the first entry the client can
+         --  use wins, the default identity (Local) is tried last. See
+         --  Identity_Fits for the rules. For TLS 1.2 the chosen identity also
+         --  fixes the cipher-suite family, so Eff_12 replaces Candidate_12.
          declare
             Set   : constant Identity_Set := S.HC.Cfg.Identities.all;
             Found : Boolean := False;
@@ -886,7 +894,7 @@ is
                     Post =>
                       S.State in Wait_Client_Hello | Error_State
                       and then (if S.State = Error_State
-                                then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                                then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
                       and then (if S.State = Wait_Client_Hello then S.Role = Role_Server)
                       and then
                         (if S.State = Wait_Client_Hello
@@ -906,7 +914,7 @@ is
                         pragma
                           Assert_And_Cut
                             (S.State = Error_State
-                             and then not Has_Plaintext (S)
+                             and then not Has_Plaintext (S) and then Error_State_Scrubbed (S)
                              and then Result /= Plaintext_Ready
                              and then S.State in Wait_Client_Hello | Error_State
                              and then
@@ -942,7 +950,7 @@ is
                     Post =>
                       S.State in Wait_Client_Hello | Error_State
                       and then (if S.State = Error_State
-                                then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                                then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
                       and then (if S.State = Wait_Client_Hello and then not More_Input_Needed
                                 then S.Role = Role_Server)
                       and then

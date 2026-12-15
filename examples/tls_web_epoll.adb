@@ -69,12 +69,28 @@ procedure TLS_Web_Epoll is
    --  read(2) / write(2) — no per-byte copy needed. Cuts ~16 KB of
    --  byte-shuffling per record on the bulk-throughput path.
 
-   --  A response body read from disk. Its own access type over an
-   --  UNCONSTRAINED Byte_Seq: an example must not share a type with the
-   --  library's internals.
-   type Cached_Body_Access is access all Byte_Seq;
+   --  A response body read from disk, reference-counted within its owning
+   --  worker task so replacing the cache slot while connections are still
+   --  sending neither use-after-frees nor leaks heap memory.
+   type Cached_Body (Last : N32) is record
+      Refs : Natural := 1;
+      Data : Byte_Seq (0 .. Last);
+   end record;
+   type Cached_Body_Access is access all Cached_Body;
    procedure Free_Cached_Body is new
-     Ada.Unchecked_Deallocation (Byte_Seq, Cached_Body_Access);
+     Ada.Unchecked_Deallocation (Cached_Body, Cached_Body_Access);
+
+   procedure Release_Body (B : in out Cached_Body_Access) is
+   begin
+      if B /= null then
+         if B.Refs > 1 then
+            B.Refs := B.Refs - 1;
+         else
+            Free_Cached_Body (B);
+         end if;
+         B := null;
+      end if;
+   end Release_Body;
 
    --  Only the request path's characters an HTTP path may carry, no
    --  ".." segment, an absolute path. Anything else is answered 404 and
@@ -139,7 +155,7 @@ procedure TLS_Web_Epoll is
          SIO.Close (F);
          return null;
       end if;
-      Res := new Byte_Seq (0 .. N32 (Size) - 1);
+      Res := new Cached_Body (Last => N32 (Size) - 1);
       declare
          Chunk : Stream_Element_Array (1 .. 65536);
          Last  : Stream_Element_Offset;
@@ -149,8 +165,8 @@ procedure TLS_Web_Epoll is
             SIO.Read (F, Chunk, Last);
             exit when Last < Chunk'First;
             for I in Chunk'First .. Last loop
-               exit when Pos > Res'Last;
-               Res (Pos) := SPARKNaCl.Byte (Chunk (I));
+               exit when Pos > Res.Data'Last;
+               Res.Data (Pos) := SPARKNaCl.Byte (Chunk (I));
                Pos := Pos + 1;
             end loop;
          end loop;
@@ -250,6 +266,7 @@ procedure TLS_Web_Epoll is
    --  How long epoll_wait may sleep before the deadline sweep runs.
    Sweep_Interval_Ms : constant := 1000;
 
+   EINTR  : constant := 4;
    EAGAIN : constant := 11;
 
    --  Per-connection state. A connection holds its Session for its whole
@@ -327,6 +344,7 @@ procedure TLS_Web_Epoll is
             and then Cache_Path_Len = Full'Length
             and then Cache_Path (1 .. Cache_Path_Len) = Full
          then
+            Cache_Body.Refs := Cache_Body.Refs + 1;
             return Cache_Body;
          end if;
          declare
@@ -335,15 +353,10 @@ procedure TLS_Web_Epoll is
             if Loaded = null then
                return null;
             end if;
-            --  Free the old body unless a connection is still sending it
-            --  (freeing it regardless was a use-after-free before
-            --  2026-09-24). One still in use is left to leak, which on a
-            --  cache miss mid-response is the rare case.
-            if Cache_Body /= null
-              and then (for all C of Conns.all => C.Body_Ref /= Cache_Body)
-            then
-               Free_Cached_Body (Cache_Body);
-            end if;
+            --  Drop the cache's reference; any connections still streaming
+            --  the previous body hold their own reference and free it on
+            --  Close_Conn (zero UAF, zero unbounded leak).
+            Release_Body (Cache_Body);
             Cache_Body := Loaded;
             if Full'Length <= Cache_Path'Length then
                Cache_Path (1 .. Full'Length) := Full;
@@ -351,6 +364,7 @@ procedure TLS_Web_Epoll is
             else
                Cache_Path_Len := 0;
             end if;
+            Cache_Body.Refs := Cache_Body.Refs + 1;
             return Cache_Body;
          end;
       end Get_Cached;
@@ -400,7 +414,7 @@ procedure TLS_Web_Epoll is
             Open := Open - 1;
          end if;
          Conn.State := Closed;
-         Conn.Body_Ref := null;
+         Release_Body (Conn.Body_Ref);
          Conn.Out_Len := 0;
          Conn.Out_Sent := 0;
          Conn.Close_Queued := False;
@@ -485,9 +499,9 @@ procedure TLS_Web_Epoll is
             SPARKTLS.Drain_Ciphertext (Conn.S, Conn.Out_Buf, Conn.Out_Len);
             if Conn.Out_Len = 0 then
                if Conn.State = Sending and then Conn.Body_Ref /= null
-                 and then Conn.Body_Off < N32 (Conn.Body_Ref'Length)
+                 and then Conn.Body_Off < N32 (Conn.Body_Ref.Data'Length)
                then
-                  Write_Next (Conn.S, Conn.Body_Ref.all, Conn.Body_Off, Written);
+                  Write_Next (Conn.S, Conn.Body_Ref.Data, Conn.Body_Off, Written);
                   if Written = 0 then
                      Conn.State := Closed;
                      return;
@@ -508,23 +522,10 @@ procedure TLS_Web_Epoll is
          end loop;
       end Pump_Send;
 
-      procedure Handle_Readable (Idx : Conn_Index) is
+      procedure Drive_Session (Idx : Conn_Index) is
          Conn : Connection renames Conns (Idx);
-         Rd : long;
-         Fed : N32;
-         Res : SPARKTLS.Action;
+         Res  : SPARKTLS.Action;
       begin
-         Conn.Last_Activity := Ada.Real_Time.Clock;
-         --  Read directly into Raw_Buf — Byte_Seq is array of Unsigned_8,
-         --  byte-identical to a C buffer.
-         Rd := C_Read (Conn.FD, Raw_Buf'Address, Raw_Buf'Length);
-         if Rd <= 0 then
-            Conn.State := Closed;
-            return;
-         end if;
-
-         SPARKTLS.Feed_Ciphertext (Conn.S, Raw_Buf (0 .. N32 (Rd) - 1), Fed);
-
          --  Process TLS state machine
          loop
             SPARKTLS.Server.Advance (Conn.S, Pool.all, Res);
@@ -654,7 +655,7 @@ procedure TLS_Web_Epoll is
 
                                           Full : constant String :=
                                              Docroot (1 .. Doc_Len) & Path;
-                                          Body_Ref : constant Cached_Body_Access :=
+                                          Body_Ref : Cached_Body_Access :=
                                              (if Safe_Path (Path) then Get_Cached (Full) else null);
                                           --  Header is small; build inline (no body copy).
                                           Hdr_Str : constant String :=
@@ -675,7 +676,7 @@ procedure TLS_Web_Epoll is
                                                    & Content_Type (Path)
                                                    & ASCII.CR & ASCII.LF
                                                    & "Content-Length:"
-                                                   & Body_Ref'Length'Image
+                                                   & Body_Ref.Data'Length'Image
                                                    & ASCII.CR & ASCII.LF
                                                    & "Connection: close"
                                                    & ASCII.CR & ASCII.LF
@@ -701,12 +702,19 @@ procedure TLS_Web_Epoll is
                                                 exit when Written = 0;
                                                 Total_Sent := Total_Sent + Written;
                                              end loop;
+                                             if Total_Sent < Hdr_Bytes'Length then
+                                                Release_Body (Body_Ref);
+                                                Conn.State := Closed;
+                                             else
+                                                Release_Body (Conn.Body_Ref);
+                                                Conn.Body_Ref := Body_Ref;
+                                                Body_Ref := null;
+                                                Conn.Body_Off := 0;
+                                                Conn.Close_Queued := False;
+                                                Conn.State := Sending;
+                                                Pump_Send (Idx);
+                                             end if;
                                           end;
-                                          Conn.Body_Ref := Body_Ref;
-                                          Conn.Body_Off := 0;
-                                          Conn.Close_Queued := False;
-                                          Conn.State := Sending;
-                                          Pump_Send (Idx);
                                        end;
                                     end;
                                  end if;
@@ -723,7 +731,7 @@ procedure TLS_Web_Epoll is
                   --  Answer the peer's close_notify with ours, then close once
                   --  the socket has taken it.
                   SPARKTLS.Server.Close_Notify (Conn.S);
-                  Conn.Body_Ref := null;
+                  Release_Body (Conn.Body_Ref);
                   Conn.Close_Queued := True;
                   Conn.State := Sending;
                   Pump_Send (Idx);
@@ -735,7 +743,7 @@ procedure TLS_Web_Epoll is
                   --  before 2026-09-26.)
                   Log ("  TLS error: " &
                      SPARKTLS.Describe (SPARKTLS.Last_Error (Conn.S)));
-                  Conn.Body_Ref := null;
+                  Release_Body (Conn.Body_Ref);
                   Conn.Close_Queued := True;
                   Conn.State := Sending;
                   Pump_Send (Idx);
@@ -745,6 +753,40 @@ procedure TLS_Web_Epoll is
                   null;
             end case;
          end loop;
+      end Drive_Session;
+
+      procedure Handle_Readable (Idx : Conn_Index) is
+         Conn : Connection renames Conns (Idx);
+         Rd   : long;
+         Fed  : N32;
+      begin
+         Conn.Last_Activity := Ada.Real_Time.Clock;
+         --  Read directly into Raw_Buf — Byte_Seq is array of Unsigned_8,
+         --  byte-identical to a C buffer.
+         Rd := C_Read (Conn.FD, Raw_Buf'Address, Raw_Buf'Length);
+         if Rd < 0 then
+            declare
+               Err : constant Integer := GNAT.OS_Lib.Errno;
+            begin
+               if Err = EAGAIN or else Err = EINTR then
+                  return;
+               end if;
+            end;
+            Conn.State := Closed;
+            return;
+         elsif Rd = 0 then
+            Conn.State := Closed;
+            return;
+         end if;
+
+         SPARKTLS.Feed_Ciphertext (Conn.S, Raw_Buf (0 .. N32 (Rd) - 1), Fed);
+         if Fed < N32 (Rd) then
+            --  Input buffer full: never silently drop unread ciphertext bytes.
+            Conn.State := Closed;
+            return;
+         end if;
+
+         Drive_Session (Idx);
       end Handle_Readable;
 
       --  Room for one more connection: a free entry and a free handshake
@@ -850,8 +892,15 @@ procedure TLS_Web_Epoll is
                Conns (Idx).State := Closed;
             else
                if (Ev and unsigned (EPOLLOUT)) /= 0 then
-                  --  Socket drained: continue the response.
+                  --  Socket drained: continue the response and resume any
+                  --  buffered TLS input that stalled while Want_Out was set.
                   Pump_Send (Idx);
+                  if Conns (Idx).State /= Closed
+                    and then not Conns (Idx).Want_Out
+                    and then SPARKTLS.Input_Available (Conns (Idx).S) > 0
+                  then
+                     Drive_Session (Idx);
+                  end if;
                end if;
                if (Ev and unsigned (EPOLLIN)) /= 0
                  and then Conns (Idx).State /= Closed

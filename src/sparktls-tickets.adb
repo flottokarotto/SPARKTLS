@@ -164,10 +164,12 @@ is
          Buf (Plain_Sig_Scheme_Off)     := Byte (Shift_Right (Sig_W, 8) and 16#FF#);
          Buf (Plain_Sig_Scheme_Off + 1) := Byte (Sig_W and 16#FF#);
       end;
-      --  pq_info (1 byte): bits 0..1 = PQ_Auth, bits 2..3 = Client_PQ_Auth
+      --  pq_info (1 byte): bits 0..1 = PQ_Auth, bits 2..3 = Client_PQ_Auth,
+      --  bits 4..7 = Client_Sig_Scheme (Maybe_Sig_Scheme'Pos, 0..12).
       Buf (Plain_PQ_Info_Off) :=
         PQ_Level_To_Bits (Plain.PQ_Auth)
-        or Shift_Left (PQ_Level_To_Bits (Plain.Client_PQ_Auth), 2);
+        or Shift_Left (PQ_Level_To_Bits (Plain.Client_PQ_Auth), 2)
+        or Shift_Left (Byte (Maybe_Sig_Scheme'Pos (Plain.Client_Sig_Scheme)), 4);
       --  sid_len (1 byte) + sid (SID_Len bytes, zero-padded out)
       Buf (Plain_SID_Len_Off) := Byte (Plain.SID_Len);
       if Plain.SID_Len > 0 then
@@ -203,6 +205,7 @@ is
       Flags      : Byte;
       Kind       : Ticket_Kind;
       Sig_Scheme : Maybe_Sig_Scheme;
+      Cli_Sig    : Maybe_Sig_Scheme;
       PQ_Auth    : PQ_Auth_Level;
       Cli_PQ     : PQ_Auth_Level;
    begin
@@ -248,9 +251,14 @@ is
                return;
             end if;
          end if;
-         if (PQ_Byte and 16#F0#) /= 0 then
-            return;
-         end if;
+         declare
+            Cli_Nib : constant Natural := Natural (Shift_Right (PQ_Byte, 4));
+         begin
+            if Cli_Nib > Maybe_Sig_Scheme'Pos (Maybe_Sig_Scheme'Last) then
+               return;
+            end if;
+            Cli_Sig := Maybe_Sig_Scheme'Val (Cli_Nib);
+         end;
          Bits_To_PQ_Level (PQ_Byte and 16#03#, PQ_Auth, PQ_OK1);
          Bits_To_PQ_Level (Shift_Right (PQ_Byte, 2) and 16#03#, Cli_PQ, PQ_OK2);
          if not PQ_OK1 or else not PQ_OK2 then
@@ -280,6 +288,7 @@ is
       end loop;
       Plain.SNI_Hash := Buf (Plain_SNI_Hash_Off .. Plain_SNI_Hash_Off + 31);
       Plain.Peer_Sig_Scheme := Sig_Scheme;
+      Plain.Client_Sig_Scheme := Cli_Sig;
       Plain.PQ_Auth := PQ_Auth;
       Plain.Client_PQ_Auth := Cli_PQ;
       Plain.SID_Len := SID_Len;
@@ -327,14 +336,7 @@ is
             K   => Key,
             AAD => AAD);
          Ct (0 .. Plain_Len - 1) := Ct_Slice;
-         pragma Warnings (GNATProve, Off, "statement has no effect");
-         Sanitize (Plain_Slice);
-         pragma Warnings (GNATProve, On, "statement has no effect");
       end;
-      pragma Warnings (GNATProve, Off, "statement has no effect");
-      Sanitize (Plain_Buf);
-      Sanitize (Key);
-      pragma Warnings (GNATProve, On, "statement has no effect");
 
       --  Assemble wire: Key_ID (4) | Nonce (12) | Ct (N) | Tag (16)
       Ticket (0 .. 3) := Byte_Seq (Key_ID);
@@ -409,25 +411,13 @@ is
             N      => Nonce_B,
             K      => Key,
             AAD    => AAD);
-         pragma Warnings (GNATProve, Off, "statement has no effect");
-         Sanitize (Key);
-         pragma Warnings (GNATProve, On, "statement has no effect");
          if not AES_OK then
-            pragma Warnings (GNATProve, Off, "statement has no effect");
-            Sanitize (Pt_Slice);
-            pragma Warnings (GNATProve, On, "statement has no effect");
             return;
          end if;
          Plain_Buf (0 .. Ct_Len - 1) := Pt_Slice;
-         pragma Warnings (GNATProve, Off, "statement has no effect");
-         Sanitize (Pt_Slice);
-         pragma Warnings (GNATProve, On, "statement has no effect");
       end;
 
       Decode_Plain (Plain_Buf, Ct_Len, Expect_Kind, Plain, Decode_OK);
-      pragma Warnings (GNATProve, Off, "statement has no effect");
-      Sanitize (Plain_Buf);
-      pragma Warnings (GNATProve, On, "statement has no effect");
       if not Decode_OK then
          return;
       end if;

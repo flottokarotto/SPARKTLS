@@ -98,7 +98,9 @@ project Sparktls is
       for Default_Switches ("Ada") use
         ("-gnat2022", -- Ada 2022
          "-gnatw.X",  -- Disable warnings for No_Exception_Propagation
-         "-gnatQ") &  -- Don't quit. Generate ALI and tree files even if illegalities
+         "-gnatQ",    -- Don't quit. Generate ALI and tree files even if illegalities
+         "-fstrub=all",
+         "-fzero-call-used-regs=used") &
         Compile_Checks_Switches &
         Build_Switches &
         Runtime_Checks_Switches &

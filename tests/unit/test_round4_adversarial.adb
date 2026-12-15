@@ -14,6 +14,7 @@
 --       without hanging; Integrity.Check passes on stamped binary.
 
 with Ada.Command_Line;
+with Ada.Directories;
 with Ada.Text_IO;          use Ada.Text_IO;
 with Interfaces;           use Interfaces;
 with SPARKNaCl;            use SPARKNaCl;
@@ -586,6 +587,472 @@ begin
       Check ("R4 Anvil-client: ServerHello invalid legacy_version yields Protocol_Version",
              State (Cli) = Error_State and then Last_Error (Cli) = Protocol_Version);
       Drop (Cli, Test_Pool.Handshakes);
+   end;
+
+   ---------------------------------------------------------------------------
+   --  9. TLS-H2: Server-side mTLS enforces Config.Revocation and CRLs
+   --     in both TLS 1.3 and TLS 1.2 (Hard_Fail without CRLs fails closed).
+   ---------------------------------------------------------------------------
+   declare
+      type Trust_Ptr is access all Trust_Store;
+      Roots    : constant Trust_Ptr := new Trust_Store;
+      Roots_OK : Boolean := False;
+      Cert_DT  : X509.Date_Time := (2027, 1, 15, 12, 0, 0);
+
+      function Valid_Cert_Time return X509.Date_Time is (Cert_DT);
+
+      procedure Run_MTLS_Revocation_Case
+        (Label       : String;
+         Ver         : Version_Policy;
+         Rev_Pol     : Revocation_Policy;
+         Expect_Conn : Boolean;
+         Expect_Err  : Error_Code := No_Error)
+      is
+         C_Cfg, S_Cfg : Config;
+         Cli          : Client_Session;
+         Srv          : Server_Session;
+         C_Out, S_Out : Byte_Seq (0 .. 65535);
+         C_N, S_N     : N32;
+         Act          : Action;
+      begin
+         C_Cfg.Versions := Ver;
+         C_Cfg.Server_Name := To_Name ("localhost");
+         C_Cfg.Local := Id'Unchecked_Access;
+         C_Cfg.Skip_Verify := True;
+         C_Cfg.Offer_Post_Quantum := False;
+         C_Cfg.Get_Time := Valid_Cert_Time'Unrestricted_Access;
+
+         S_Cfg.Versions := Ver;
+         S_Cfg.Local := Id'Unchecked_Access;
+         S_Cfg.Skip_Verify := False;
+         S_Cfg.Trust := Roots.all'Unchecked_Access;
+         S_Cfg.Verify_Mode := Mode_RFC5280;
+         S_Cfg.Offer_Post_Quantum := False;
+         S_Cfg.Request_Client_Cert := True;
+         S_Cfg.Require_Client_Cert := True;
+         S_Cfg.Revocation := Rev_Pol;
+         S_Cfg.CRLs := null;
+         S_Cfg.Get_Time := Valid_Cert_Time'Unrestricted_Access;
+
+         Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+         for Round in 1 .. 12 loop
+            for Step in 1 .. 16 loop
+               SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+               exit when Act in Need_Input | Error_Alert | Shutdown;
+            end loop;
+            Drain_All (Cli, C_Out, C_N);
+            if C_N > 0 then
+               Feed_All (Srv, C_Out (0 .. C_N - 1));
+            end if;
+            for Step in 1 .. 16 loop
+               SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act);
+               exit when Act in Need_Input | Error_Alert | Shutdown;
+            end loop;
+            Drain_All (Srv, S_Out, S_N);
+            if S_N > 0 then
+               Feed_All (Cli, S_Out (0 .. S_N - 1));
+            end if;
+            exit when State (Cli) = Connected and then State (Srv) = Connected;
+            exit when State (Cli) in Error_State | Closed
+                      or else State (Srv) in Error_State | Closed;
+         end loop;
+
+         if Expect_Conn then
+            Check (Label,
+                   State (Cli) = Connected
+                   and then State (Srv) = Connected
+                   and then SPARKTLS.Server.Has_Peer_Certificate (Srv));
+         else
+            Check (Label,
+                   State (Srv) = Error_State
+                   and then Last_Error (Srv) = Expect_Err);
+         end if;
+
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end Run_MTLS_Revocation_Case;
+   begin
+      SPARKTLS.Credentials.Load_Trust_Store (Roots.all, Cert_Path, Roots_OK);
+      Check ("TLS-H2 setup: load trust store for mTLS revocation tests", Roots_OK);
+      if Roots_OK and then Roots.Root_Count > 0 then
+         Cert_DT := X509.Not_Before (Roots.Roots (0).Cert);
+         Run_MTLS_Revocation_Case
+           ("TLS-H2 baseline: TLS 1.3 mTLS Soft_Fail (no CRLs) connects",
+            TLS_1_3_Only, Soft_Fail, Expect_Conn => True);
+         Run_MTLS_Revocation_Case
+           ("TLS-H2: TLS 1.3 mTLS Hard_Fail without CRLs fails closed (Bad_Certificate)",
+            TLS_1_3_Only, Hard_Fail, Expect_Conn => False, Expect_Err => Bad_Certificate);
+         Run_MTLS_Revocation_Case
+           ("TLS-H2 baseline: TLS 1.2 mTLS Soft_Fail (no CRLs) connects",
+            TLS_1_2_Only, Soft_Fail, Expect_Conn => True);
+         Run_MTLS_Revocation_Case
+           ("TLS-H2: TLS 1.2 mTLS Hard_Fail without CRLs fails closed (Bad_Certificate)",
+            TLS_1_2_Only, Hard_Fail, Expect_Conn => False, Expect_Err => Bad_Certificate);
+      end if;
+   end;
+
+   ---------------------------------------------------------------------------
+   --  9. Phase 0 Red/Green witnesses: TLS-M1, TLS-M2, TLS-M3, TLS-M4, TLS-M5,
+   --     TLS-M7 (each in its own No_Inline procedure to keep stack bounded).
+   ---------------------------------------------------------------------------
+   declare
+      procedure Run_TLS_M1_Test is
+         Tmp_Path : constant String := "/tmp/sparktls_tls_m1_bundle.pem";
+         type Trust_Ptr is access all Trust_Store;
+         Roots    : constant Trust_Ptr := new Trust_Store;
+         Loaded   : Natural := 0;
+         OK       : Boolean := False;
+         In_F, Out_F : File_Type;
+         Pad_Line : constant String (1 .. 63) := (1 => '#', others => 'a');
+      begin
+         Create (Out_F, Out_File, Tmp_Path);
+         --  Write >1.1 MiB of comment preamble so the cert sits past 1 MiB.
+         for I in 1 .. 18_500 loop
+            Put_Line (Out_F, Pad_Line);
+         end loop;
+         Open (In_F, In_File, Cert_Path);
+         while not End_Of_File (In_F) loop
+            Put_Line (Out_F, Get_Line (In_F));
+         end loop;
+         Close (In_F);
+         Close (Out_F);
+
+         SPARKTLS.System_Roots.Load_Bundle (Roots.all, Tmp_Path, Loaded, OK);
+         if Ada.Directories.Exists (Tmp_Path) then
+            Ada.Directories.Delete_File (Tmp_Path);
+         end if;
+         Check ("TLS-M1: Load_Bundle parses PEM bundle > 1 MiB without truncation/precondition error",
+                OK and then Loaded = 1);
+      exception
+         when others =>
+            if Is_Open (In_F) then Close (In_F); end if;
+            if Is_Open (Out_F) then Close (Out_F); end if;
+            if Ada.Directories.Exists (Tmp_Path) then
+               Ada.Directories.Delete_File (Tmp_Path);
+            end if;
+            Check ("TLS-M1: Load_Bundle parses PEM bundle > 1 MiB without exception", False);
+      end Run_TLS_M1_Test;
+      pragma No_Inline (Run_TLS_M1_Test);
+
+      procedure Run_TLS_M2_Test is
+         type Trust_Ptr is access all Trust_Store;
+         Roots    : constant Trust_Ptr := new Trust_Store;
+         Roots_OK : Boolean := False;
+         Cert_DT  : X509.Date_Time;
+         function Valid_T return X509.Date_Time is (Cert_DT);
+         C_Cfg, S_Cfg : Config;
+         Cli          : Client_Session;
+         Srv          : Server_Session;
+         C_Out, S_Out : Byte_Seq (0 .. 65535);
+         C_N, S_N     : N32;
+         Act          : Action;
+         Client_Alert_Emitted : Boolean := False;
+      begin
+         SPARKTLS.Credentials.Load_Trust_Store (Roots.all, Cert_Path, Roots_OK);
+         if Roots_OK and then Roots.Root_Count > 0 then
+            Cert_DT := X509.Not_Before (Roots.Roots (0).Cert);
+            C_Cfg.Versions := TLS_1_3_Only;
+            C_Cfg.Skip_Verify := False;
+            C_Cfg.Trust := Roots.all'Unchecked_Access;
+            C_Cfg.Verify_Mode := Mode_RFC5280;
+            C_Cfg.Server_Name := To_Name ("localhost");
+            C_Cfg.Revocation := Hard_Fail;
+            C_Cfg.CRLs := null;
+            C_Cfg.Offer_Post_Quantum := False;
+            C_Cfg.Get_Time := Valid_T'Unrestricted_Access;
+
+            S_Cfg.Versions := TLS_1_3_Only;
+            S_Cfg.Local := Id'Unchecked_Access;
+            S_Cfg.Offer_Post_Quantum := False;
+            S_Cfg.Get_Time := Valid_T'Unrestricted_Access;
+
+            Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+            for Round in 1 .. 8 loop
+               for Step in 1 .. 16 loop
+                  SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+                  exit when Act in Need_Input | Error_Alert | Shutdown;
+               end loop;
+               Drain_All (Cli, C_Out, C_N);
+               if State (Cli) = Error_State and then C_N > 6 then
+                  for K in N32 range 0 .. C_N - 5 loop
+                     if C_Out (K) = 16#17# and then C_Out (K + 1) = 16#03#
+                       and then C_Out (K + 2) = 16#03#
+                     then
+                        Client_Alert_Emitted := True;
+                        exit;
+                     end if;
+                  end loop;
+               end if;
+               exit when State (Cli) = Error_State;
+               if C_N > 0 then
+                  Feed_All (Srv, C_Out (0 .. C_N - 1));
+               end if;
+               for Step in 1 .. 16 loop
+                  SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act);
+                  exit when Act in Need_Input | Error_Alert | Shutdown;
+               end loop;
+               Drain_All (Srv, S_Out, S_N);
+               if S_N > 0 then
+                  Feed_All (Cli, S_Out (0 .. S_N - 1));
+               end if;
+            end loop;
+            Check ("TLS-M2: TLS 1.3 client Hard_Fail revocation emits encrypted alert record",
+                   State (Cli) = Error_State
+                   and then Last_Error (Cli) = Bad_Certificate
+                   and then Client_Alert_Emitted);
+            Drop (Cli, Test_Pool.Handshakes);
+            Drop (Srv, Test_Pool.Handshakes);
+         end if;
+      end Run_TLS_M2_Test;
+      pragma No_Inline (Run_TLS_M2_Test);
+
+      procedure Run_TLS_M3_Test is
+         type Id_Ptr is access all Identity;
+         RSA_Id : constant Id_Ptr := new Identity;
+         RSA_OK : Boolean := False;
+         Id_Set : aliased Identity_Set;
+         function Pick_RSA (SNI : String) return Maybe_Identity_Access is
+         begin
+            if SNI = "localhost" then
+               return RSA_Id.all'Unrestricted_Access;
+            end if;
+            return null;
+         end Pick_RSA;
+         function Valid_2027 return X509.Date_Time is
+           ((Year => 2027, Month => 1, Day => 15, Hour => 12, Minute => 0, Second => 0));
+         C_Cfg, S_Cfg : Config;
+         Cli          : Client_Session;
+         Srv          : Server_Session;
+         C_Out, S_Out : Byte_Seq (0 .. 65535);
+         C_N, S_N     : N32;
+         Act          : Action;
+      begin
+         SPARKTLS.Credentials.Load_Identity
+           (RSA_Id.all, "tests/certs/rsa.crt", "tests/certs/rsa.key", RSA_OK);
+         if RSA_OK then
+            Id_Set.Count := 1;
+            Id_Set.Items (1) := Id'Unchecked_Access;  --  ECDSA P-256
+
+            C_Cfg.Versions := TLS_1_3_Only;
+            C_Cfg.Skip_Verify := True;
+            C_Cfg.Server_Name := To_Name ("localhost");
+            C_Cfg.Offer_Post_Quantum := False;
+            C_Cfg.Get_Time := Valid_2027'Unrestricted_Access;
+
+            S_Cfg.Versions := TLS_1_3_Only;
+            S_Cfg.Local := Id'Unchecked_Access;
+            S_Cfg.Identities := Id_Set'Unchecked_Access;
+            S_Cfg.Select_Identity := Pick_RSA'Unrestricted_Access;
+            S_Cfg.Offer_Post_Quantum := False;
+            S_Cfg.Get_Time := Valid_2027'Unrestricted_Access;
+
+            Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+            for Round in 1 .. 10 loop
+               for Step in 1 .. 16 loop
+                  SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+                  exit when Act in Need_Input | Error_Alert | Shutdown;
+               end loop;
+               Drain_All (Cli, C_Out, C_N);
+               if C_N > 0 then Feed_All (Srv, C_Out (0 .. C_N - 1)); end if;
+               for Step in 1 .. 16 loop
+                  SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act);
+                  exit when Act in Need_Input | Error_Alert | Shutdown;
+               end loop;
+               Drain_All (Srv, S_Out, S_N);
+               if S_N > 0 then Feed_All (Cli, S_Out (0 .. S_N - 1)); end if;
+               exit when State (Cli) = Connected and then State (Srv) = Connected;
+               exit when State (Cli) in Error_State | Closed
+                         or else State (Srv) in Error_State | Closed;
+            end loop;
+            Check ("TLS-M3: SNI Select_Identity (RSA) not overwritten by Config.Identities (ECDSA)",
+                   State (Cli) = Connected
+                   and then Get_Signature_Scheme (Cli) in
+                     Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512);
+            Drop (Cli, Test_Pool.Handshakes);
+            Drop (Srv, Test_Pool.Handshakes);
+         end if;
+      end Run_TLS_M3_Test;
+      pragma No_Inline (Run_TLS_M3_Test);
+
+      procedure Run_TLS_M4_Test is
+         C_Cfg, S_Cfg : Config;
+         Cli          : Client_Session;
+         Srv          : Server_Session;
+         C_Out, S_Out : Byte_Seq (0 .. 65535);
+         C_N, S_N     : N32;
+         Act          : Action;
+         Encrypted_Alert_Seen : Boolean := False;
+      begin
+         C_Cfg.Versions := TLS_1_2_Only;
+         C_Cfg.Skip_Verify := True;
+         C_Cfg.Offer_Post_Quantum := False;
+         C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+         S_Cfg.Versions := TLS_1_2_Only;
+         S_Cfg.Local := Id'Unchecked_Access;
+         S_Cfg.Offer_Post_Quantum := False;
+         S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+         Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+         --  Round 1: ClientHello -> Server -> SH/Cert/SKE/SHD -> Client
+         --  Round 2: Client CKE+CCS+Finished -> Server -> CCS+EncryptedFinished
+         for Round in 1 .. 4 loop
+            for Step in 1 .. 16 loop
+               SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+               exit when Act in Need_Input | Error_Alert | Shutdown;
+            end loop;
+            Drain_All (Cli, C_Out, C_N);
+            if State (Cli) = Error_State then
+               --  Alert record: type 0x15, version 0x0303, frag_len > 2 (encrypted)
+               if C_N >= 7 and then C_Out (0) = 16#15# then
+                  declare
+                     Frag_Len : constant N32 := N32 (C_Out (3)) * 256 + N32 (C_Out (4));
+                  begin
+                     Encrypted_Alert_Seen := Frag_Len > 2;
+                  end;
+               end if;
+               exit;
+            end if;
+            if C_N > 0 then Feed_All (Srv, C_Out (0 .. C_N - 1)); end if;
+
+            for Step in 1 .. 16 loop
+               SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act);
+               exit when Act in Need_Input | Error_Alert | Shutdown;
+            end loop;
+            Drain_All (Srv, S_Out, S_N);
+            if S_N > 0 then
+               --  When server sends CCS (0x14, 6 bytes) + encrypted Finished (0x16),
+               --  flip the last byte of the encrypted Finished record to force Bad_Record_MAC.
+               if S_N > 10 and then S_Out (0) = 16#14# and then S_Out (6) = 16#16# then
+                  S_Out (S_N - 1) := S_Out (S_N - 1) xor 16#FF#;
+               end if;
+               Feed_All (Cli, S_Out (0 .. S_N - 1));
+            end if;
+         end loop;
+
+         Check ("TLS-M4: TLS 1.2 post-CCS Bad_Record_MAC alert is encrypted (frag_len > 2)",
+                State (Cli) = Error_State
+                and then Last_Error (Cli) = Bad_Record_MAC
+                and then Encrypted_Alert_Seen);
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end Run_TLS_M4_Test;
+      pragma No_Inline (Run_TLS_M4_Test);
+
+      procedure Run_TLS_M5_Test is
+         Cli     : Client_Session;
+         Keys    : Traffic_Keys;
+         Rec     : Byte_Seq (0 .. 1023);
+         Rec_Len : N32;
+         Act     : Action;
+         Empty   : constant Byte_Seq (1 .. 0) := (others => 0);
+         Short_NST : constant Byte_Seq (0 .. 9) :=
+           (16#04#, 16#00#, 16#00#, 16#06#, 0, 0, 0, 60, 0, 0);
+         Good_NST  : constant Byte_Seq := Make_NST (60, Empty);
+         Trail_NST : Byte_Seq (0 .. Good_NST'Last + 1) := (others => 0);
+      begin
+         TS.Install_Test_Traffic (Cli, Suite_AES_128_GCM_SHA256);
+         Keys := TS.Server_Keys (Cli);
+         Build_Enc (Keys, Records.Content_Handshake, Short_NST, Rec, Rec_Len);
+         Feed_All (Cli, Rec (0 .. Rec_Len - 1));
+         SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+         Check ("TLS-M5: truncated NST (<15 bytes) rejected with Decode_Error",
+                State (Cli) = Error_State and then Last_Error (Cli) = Decode_Error);
+
+         Trail_NST (0 .. Good_NST'Last) := Good_NST;
+         Trail_NST (Trail_NST'Last) := 16#EE#;
+         declare
+            New_Body : constant N32 := N32 (Trail_NST'Length) - 4;
+         begin
+            Trail_NST (1) := Byte (New_Body / 65536);
+            Trail_NST (2) := Byte ((New_Body / 256) mod 256);
+            Trail_NST (3) := Byte (New_Body mod 256);
+         end;
+         TS.Reset (Cli);
+         TS.Install_Test_Traffic (Cli, Suite_AES_128_GCM_SHA256);
+         Keys := TS.Server_Keys (Cli);
+         Build_Enc (Keys, Records.Content_Handshake, Trail_NST, Rec, Rec_Len);
+         Feed_All (Cli, Rec (0 .. Rec_Len - 1));
+         SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+         Check ("TLS-M5: NST with trailing byte rejected with Decode_Error",
+                State (Cli) = Error_State and then Last_Error (Cli) = Decode_Error);
+      end Run_TLS_M5_Test;
+      pragma No_Inline (Run_TLS_M5_Test);
+
+      procedure Run_TLS_M7_Test is
+         Cli     : Client_Session;
+         Keys    : Traffic_Keys;
+         Rec     : Byte_Seq (0 .. 255);
+         Rec_Len : N32;
+         Act     : Action;
+         CN_Msg  : constant Byte_Seq (0 .. 1) := (16#01#, 16#00#);
+      begin
+         TS.Install_Test_Traffic (Cli, Suite_AES_128_GCM_SHA256);
+         Keys := TS.Server_Keys (Cli);
+         SPARKTLS.Client.Close_Notify (Cli);
+         declare
+            Tmp : Byte_Seq (0 .. 255);
+            N   : N32;
+         begin
+            Drain_All (Cli, Tmp, N);
+         end;
+         Build_Enc (Keys, Records.Content_Alert, CN_Msg, Rec, Rec_Len);
+         Feed_All (Cli, Rec (0 .. Rec_Len - 1));
+         SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+         Check ("TLS-M7: Closing + peer close_notify transitions immediately to Closed",
+                State (Cli) = Closed);
+      end Run_TLS_M7_Test;
+      pragma No_Inline (Run_TLS_M7_Test);
+
+      --  TLS-FUZZ-1 (found by Mode 2 BoringSSL differential fuzzer):
+      --  RFC 8446 Appendix D.4: server-sent dummy CCS is only valid AFTER
+      --  ServerHello or HelloRetryRequest; pre-ServerHello CCS MUST be
+      --  rejected with Unexpected_Message even in Allow_Both / TLS_1_3_Only.
+      procedure Run_TLS_Fuzz1_Pre_SH_CCS_Test is
+         type Pol_Arr is array (1 .. 2) of Version_Policy;
+         Pols    : constant Pol_Arr := (Allow_Both, TLS_1_3_Only);
+         C_Cfg   : Config;
+         Cli     : Client_Session;
+         Act     : Action;
+         C_Out   : Byte_Seq (0 .. 4095);
+         C_N     : N32;
+         CCS_Rec : constant Byte_Seq (0 .. 5) :=
+           (16#14#, 16#03#, 16#03#, 16#00#, 16#01#, 16#01#);
+      begin
+         for I in Pols'Range loop
+            C_Cfg := (others => <>);
+            C_Cfg.Versions := Pols (I);
+            C_Cfg.Skip_Verify := True;
+            C_Cfg.Offer_Post_Quantum := False;
+            C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+            Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+            Drain_All (Cli, C_Out, C_N);
+            SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+            Feed_All (Cli, CCS_Rec);
+            SPARKTLS.Client.Advance (Cli, Test_Pool.Handshakes, Act);
+            Check ("TLS-FUZZ-1: pre-ServerHello CCS rejected in policy" & I'Image
+                   & " (Unexpected_Message)",
+                   State (Cli) = Error_State and then Last_Error (Cli) = Unexpected_Message);
+            Drop (Cli, Test_Pool.Handshakes);
+         end loop;
+      end Run_TLS_Fuzz1_Pre_SH_CCS_Test;
+      pragma No_Inline (Run_TLS_Fuzz1_Pre_SH_CCS_Test);
+   begin
+      Run_TLS_M1_Test;
+      Run_TLS_M2_Test;
+      Run_TLS_M3_Test;
+      Run_TLS_M4_Test;
+      Run_TLS_M5_Test;
+      Run_TLS_M7_Test;
+      Run_TLS_Fuzz1_Pre_SH_CCS_Test;
    end;
 
    Put_Line ("  test_round4_adversarial:" & Total'Image & " total,"

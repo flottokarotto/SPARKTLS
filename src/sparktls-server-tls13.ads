@@ -23,7 +23,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready);
 
    procedure Advance_Handshake_13
      (S      : in out Server_Session;

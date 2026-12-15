@@ -238,6 +238,9 @@ is
        and then (if Free_Space (Output)'Old
                    >= Record_Header_Size + N32 (Plaintext'Length) + 1 + Tag_Size
                  then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Build_Encrypted_Record, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
    --  Decrypt a TLS 1.3 encrypted record.
    --  RFC 8446 Section 5.4: Valid reports AEAD authentication and
@@ -289,6 +292,9 @@ is
             then Plain_Len = 0
               and Inner_Type = 0
               and (for all I in Plaintext'Range => Plaintext (I) = 0));     --  bounds & zero-on-fail
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Decrypt_Record, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
    --  RFC 8446 5: Build a Change Cipher Spec record.
    --  Always exactly 6 bytes: header(5) + payload(1 byte = 0x01).
@@ -327,6 +333,9 @@ is
                    and then Output.Write_Pos = Output.Write_Pos'Old)
        and then (if Free_Space (Output)'Old >= Record_Header_Size + 3 + Tag_Size
                  then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Build_Alert_Record, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
    --  Build a plaintext alert record (no encryption).
    --  Uses RFLX-generated alert serializer for the payload.

@@ -63,6 +63,9 @@ is
        and then (if Len = 32 then (for all I in N32 range 32 .. 47 => Secret (I) = 0))
        and then (if Suite = Suite_AES_128_GCM_SHA256
                  then (for all I in N32 range 16 .. 31 => TK.Key (I) = 0));
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Update_Secret, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
    --  Build a KeyUpdate handshake message into Out_Buf.
    --  Request is True to ask the peer to rotate in turn.

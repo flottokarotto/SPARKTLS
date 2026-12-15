@@ -112,10 +112,15 @@ is
             end if;
          end;
 
-         --  Decode starting from this position, filtering strictly for CERTIFICATE
-         --  blocks so non-certificate PEM entries are never Base64-decoded.
-         PEM.Decode
-           (Text (Pos .. Text'Last), Result, Expected_Label => PEM.Label_Certificate);
+         --  TLS-M1: Pass a 1-based bounded window so Input'Last <= PEM.Max_PEM_Input
+         --  holds even for bundles between 1 MiB and Max_Bundle_Bytes (2 MiB).
+         declare
+            Max_Win : constant Positive := Positive'Min (65_536, PEM.Max_PEM_Input);
+            Win_Len : constant Positive := Positive'Min (Text'Last - Pos + 1, Max_Win);
+            Window  : constant String (1 .. Win_Len) := Text (Pos .. Pos + Win_Len - 1);
+         begin
+            PEM.Decode (Window, Result, Expected_Label => PEM.Label_Certificate);
+         end;
 
          if Result.OK
            and then Result.Label = PEM.Label_Certificate
@@ -129,8 +134,11 @@ is
             end if;
          end if;
 
-         if Result.Next_Pos > Pos then
-            Pos := Result.Next_Pos;
+         if Result.Next_Pos > 1 then
+            if Result.Next_Pos - 1 > Text'Last - Pos then
+               return;
+            end if;
+            Pos := Pos + (Result.Next_Pos - 1);
          elsif Pos <= Text'Last - 11 then
             Pos := Pos + 11;
          else
@@ -142,9 +150,10 @@ is
    procedure Load_Bundle
      (Store : in out Trust_Store; Path : String; Loaded : out Natural; OK : out Boolean)
    is
-      Buf     : String_Access := null;
-      Len     : Natural := 0;
-      Read_OK : Boolean := False;
+      Buf        : String_Access := null;
+      Len        : Natural := 0;
+      Read_OK    : Boolean := False;
+      Orig_Count : constant Natural := Store.Root_Count;
    begin
       Loaded := 0;
       OK := False;
@@ -165,6 +174,7 @@ is
          if Buf /= null then
             Free_String (Buf);
          end if;
+         Store.Root_Count := Orig_Count;
          Loaded := 0;
          OK := False;
    end Load_Bundle;

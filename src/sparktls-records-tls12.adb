@@ -5,6 +5,7 @@ with SPARKNaCl.MAC;
 with SPARKNaCl.Secretbox;
 with SPARKNaCl.Stream;
 with SPARKTLSCrypto.AES_GCM;
+with SPARKTLSCrypto.ChaCha20_Poly1305;
 use SPARKTLSCrypto;
 with SPARKTLS.RFLX_Bridge; use SPARKTLS.RFLX_Bridge;
 
@@ -246,9 +247,6 @@ is
       end loop;
 
       Valid := SPARKNaCl.MAC.Onetimeauth_Verify (Tag, Auth, OTK);
-      pragma Warnings (GNATprove, Off, "statement has no effect");
-      SPARKNaCl.MAC.Sanitize (OTK);
-      pragma Warnings (GNATprove, On, "statement has no effect");
    end Verify_ChaCha20_Empty_Ciphertext;
 
    --  Encode sequence number as 8-byte big-endian explicit nonce
@@ -374,7 +372,7 @@ is
             declare
                Key : constant ChaCha20_Key := Construct (Keys.Key);
             begin
-               SPARKNaCl.Secretbox.Create
+               SPARKTLSCrypto.ChaCha20_Poly1305.Encrypt
                  (C   => Ciphertext,
                   Tag => Tag,
                   M   => Plaintext,
@@ -585,7 +583,7 @@ is
                   declare
                      Key : constant ChaCha20_Key := Construct (Keys.Key);
                   begin
-                     SPARKNaCl.Secretbox.Open
+                     SPARKTLSCrypto.ChaCha20_Poly1305.Decrypt
                        (M      => Decrypted,
                         Status => Valid,
                         Tag    => Tag,

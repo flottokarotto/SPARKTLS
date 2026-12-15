@@ -64,6 +64,21 @@ procedure Test_Security_Invariants is
    function Fixed_Now return X509.Date_Time is
      ((Year => 2026, Month => 12, Day => 5, Hour => 12, Minute => 0, Second => 0));
 
+   function Always_Accept_Peer
+     (Leaf_DER   : X509.Byte_Seq;
+      Leaf       : X509.Certificate;
+      Ints       : Cert_Pool;
+      Int_Count  : Natural;
+      Anchor_DER : X509.Byte_Seq;
+      Anchor     : X509.Certificate;
+      Hostname   : String;
+      Purpose    : Validation_Purpose) return Boolean
+   is
+      pragma Unreferenced (Leaf_DER, Leaf, Ints, Int_Count, Anchor_DER, Anchor, Hostname, Purpose);
+   begin
+      return True;
+   end Always_Accept_Peer;
+
    Id    : aliased Identity;
    Id_OK : Boolean := False;
 
@@ -1033,6 +1048,312 @@ begin
              State (Cli) = Error_State and then Last_Error (Cli) = Unexpected_Message);
 
       Drop (Cli, Test_Pool.Handshakes);
+      Drop (Srv, Test_Pool.Handshakes);
+   end;
+
+   ---------------------------------------------------------------------------
+   --  16. Round 6 Witness Tests (TLS-R6-M2 single-CA Identity_Issuer_In,
+   --      L5 server Error_State terminal absorption + Error_State_Scrubbed)
+   ---------------------------------------------------------------------------
+   declare
+      Iss_Span : constant X509.Span := X509.Issuer_Raw (Id.Cert);
+      Iss_Len  : constant N32 := N32 (Iss_Span.Last - Iss_Span.First + 1);
+      --  Construct DER SEQUENCE { Issuer_Raw } (short or 1-byte long length)
+      Seq_Hdr_Len : constant N32 := (if Iss_Len < 128 then 2 else 3);
+      DN_Len      : constant N32 := Seq_Hdr_Len + Iss_Len;
+      --  Single-entry wire certificate_authorities list: [DN_Len(2) || DER_DN]
+      Single_CA   : Byte_Seq (0 .. 2 + DN_Len - 1) := (others => 0);
+   begin
+      Single_CA (0) := Byte ((DN_Len / 256) mod 256);
+      Single_CA (1) := Byte (DN_Len mod 256);
+      Single_CA (2) := 16#30#;
+      if Iss_Len < 128 then
+         Single_CA (3) := Byte (Iss_Len);
+      else
+         Single_CA (3) := 16#81#;
+         Single_CA (4) := Byte (Iss_Len);
+      end if;
+      for I in N32 range 0 .. Iss_Len - 1 loop
+         Single_CA (2 + Seq_Hdr_Len + I) := Byte (Id.Cert_DER (Iss_Span.First + X509.N32 (I)));
+      end loop;
+      Check ("TLS-R6-M2: Identity_Issuer_In matches single-CA certificate_authorities list",
+             SPARKTLS.Identity_Issuer_In (Id, Single_CA));
+   end;
+
+   declare
+      S_Cfg : Config;
+      Srv   : Server_Session;
+      Act1, Act2 : Action;
+   begin
+      --  Force server into Error_State via invalid TLS record (AppData before handshake)
+      S_Cfg.Versions := TLS_1_3_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      Feed_All (Srv, (16#17#, 16#03#, 16#03#, 16#00#, 16#01#, 16#FF#));
+      loop
+         SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act1);
+         if Act1 = Has_Output then
+            declare
+               Drain_Buf : Byte_Seq (0 .. 255);
+               Drain_N   : N32;
+            begin
+               Drain_Ciphertext (Srv, Drain_Buf, Drain_N);
+            end;
+         else
+            exit;
+         end if;
+      end loop;
+      SPARKTLS.Server.Advance (Srv, Test_Pool.Handshakes, Act2);
+      pragma Assert (Session_Security_Invariant (Srv));
+      Check ("L5: Server Error_State is absorbing (stays Error_State, returns Error_Alert)",
+             Act1 = Error_Alert
+             and then Act2 = Error_Alert
+             and then State (Srv) = Error_State);
+      Drop (Srv, Test_Pool.Handshakes);
+   end;
+
+   ---------------------------------------------------------------------------
+   --  16. Round 7 M1: Full TLS 1.2 handshake NST records Received_At and
+   --      Peer_Sig_Scheme; TLS 1.2 resume restores Negotiated_Sig_Scheme and
+   --      enforces Verify_Sig_Algos + Lifetime_Hint fail-closed.
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      T12          : Session_Ticket_12;
+   begin
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      C_Cfg.TLS12_Offer_Session_Ticket := True;
+
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+      S_Cfg.TLS12_Ticket_Lifetime := 3600;
+
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         if SPARKTLS.Client.Has_TLS12_Ticket (Cli) then
+            T12 := SPARKTLS.Client.Get_TLS12_Ticket (Cli);
+         end if;
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+      Check ("R7-M1a: TLS 1.2 full-handshake NST sets Received_At > 0 and Peer_Sig_Scheme",
+             T12.Valid and then T12.Received_At > 0 and then T12.Peer_Sig_Scheme /= Scheme_None);
+
+      if T12.Valid then
+         --  Resuming restores Negotiated_Sig_Scheme on the client
+         C_Cfg.TLS12_Resume_Ticket := T12;
+         declare
+            Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+         begin
+            Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+            Check ("R7-M1b: TLS 1.2 abbreviated resume restores Get_Signature_Scheme",
+                   State (Cli) = Connected
+                   and then SPARKTLS.Client.Was_Resumed (Cli)
+                   and then Get_Signature_Scheme (Cli) = T12.Peer_Sig_Scheme);
+            Drop (Cli, Test_Pool.Handshakes);
+            Drop (Srv, Test_Pool.Handshakes);
+         end;
+
+         --  Disallowing T12.Peer_Sig_Scheme via Verify_Sig_Algos must NOT offer T12
+         declare
+            Bad_Cfg : Config := C_Cfg;
+            Other   : constant Sig_Scheme :=
+              (if T12.Peer_Sig_Scheme = Sig_ECDSA_P256_SHA256
+               then Sig_RSA_PSS_SHA256
+               else Sig_ECDSA_P256_SHA256);
+         begin
+            Bad_Cfg.Verify_Sig_Algos (0) := Other;
+            Bad_Cfg.Verify_Sig_Algo_Count := 1;
+            declare
+               Cli : Client_Session := SPARKTLS.Client.Configure (Bad_Cfg, Test_Pool.Handshakes);
+               Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+            begin
+               Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+               Check ("R7-M1c: TLS 1.2 Verify_Sig_Algos blocks ticket with disallowed Peer_Sig_Scheme",
+                      not SPARKTLS.Client.Was_Resumed (Cli));
+               Drop (Cli, Test_Pool.Handshakes);
+               Drop (Srv, Test_Pool.Handshakes);
+            end;
+         end;
+      end if;
+   end;
+
+   ---------------------------------------------------------------------------
+   --  17. Round 7 M2: Server declines mTLS ticket issuance and resumption
+   --      when Verify_Peer or Verify_Sig_Algos is active (TLS 1.3 and 1.2).
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      T13          : Session_Ticket;
+      T12          : Session_Ticket_12;
+   begin
+      --  First mint a plain mTLS TLS 1.3 ticket (no Verify_Peer)
+      C_Cfg.Versions := TLS_1_3_Only;
+      C_Cfg.Server_Name := To_Name ("localhost");
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      C_Cfg.Local := Id'Unchecked_Access;
+
+      S_Cfg.Versions := TLS_1_3_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.Skip_Verify := True;
+      S_Cfg.Verify_Mode := Mode_RFC5280;
+      S_Cfg.Request_Client_Cert := True;
+      S_Cfg.Require_Client_Cert := True;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         if SPARKTLS.Client.Has_Session_Ticket (Cli) then
+            T13 := SPARKTLS.Client.Get_Session_Ticket (Cli);
+         end if;
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      --  Now enable Verify_Peer on the server: it MUST decline resumption AND issue no ticket
+      S_Cfg.Verify_Peer := Always_Accept_Peer'Unrestricted_Access;
+      C_Cfg.Resume_Ticket := T13;
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         Check ("R7-M2a: TLS 1.3 mTLS server with Verify_Peer declines resume and issues no ticket",
+                T13.Valid
+                and then State (Cli) = Connected
+                and then State (Srv) = Connected
+                and then not SPARKTLS.Client.Was_Resumed (Cli)
+                and then not SPARKTLS.Client.Has_Session_Ticket (Cli));
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      --  Same check for TLS 1.2 mTLS server with Verify_Peer
+      C_Cfg := (others => <>);
+      S_Cfg := (others => <>);
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Server_Name := To_Name ("localhost");
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      C_Cfg.Local := Id'Unchecked_Access;
+      C_Cfg.TLS12_Offer_Session_Ticket := True;
+
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.Skip_Verify := True;
+      S_Cfg.Verify_Mode := Mode_RFC5280;
+      S_Cfg.Request_Client_Cert := True;
+      S_Cfg.Require_Client_Cert := True;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+      S_Cfg.TLS12_Ticket_Lifetime := 3600;
+
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         if SPARKTLS.Client.Has_TLS12_Ticket (Cli) then
+            T12 := SPARKTLS.Client.Get_TLS12_Ticket (Cli);
+         end if;
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      S_Cfg.Verify_Peer := Always_Accept_Peer'Unrestricted_Access;
+      C_Cfg.TLS12_Resume_Ticket := T12;
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         Check ("R7-M2b: TLS 1.2 mTLS server with Verify_Peer declines resume and issues no ticket",
+                T12.Valid
+                and then State (Cli) = Connected
+                and then State (Srv) = Connected
+                and then not SPARKTLS.Client.Was_Resumed (Cli)
+                and then not SPARKTLS.Client.Has_TLS12_Ticket (Cli));
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      --  R7-M2c: mTLS server with Verify_Sig_Algos excluding sealed Client_Sig_Scheme
+      --  declines resumption (TLS 1.3), whereas matching Verify_Sig_Algos resumes cleanly.
+      S_Cfg := (others => <>);
+      C_Cfg := (others => <>);
+      C_Cfg.Versions := TLS_1_3_Only;
+      C_Cfg.Server_Name := To_Name ("localhost");
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      C_Cfg.Local := Id'Unchecked_Access;
+      C_Cfg.Resume_Ticket := T13;
+
+      S_Cfg.Versions := TLS_1_3_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.Skip_Verify := True;
+      S_Cfg.Verify_Mode := Mode_RFC5280;
+      S_Cfg.Request_Client_Cert := True;
+      S_Cfg.Require_Client_Cert := True;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+      S_Cfg.Verify_Sig_Algos (0) := Sig_RSA_PSS_SHA256;
+      S_Cfg.Verify_Sig_Algo_Count := 1;
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         Check ("R7-M2c: TLS 1.3 mTLS Verify_Sig_Algos declines ticket with disallowed Client_Sig_Scheme",
+                not SPARKTLS.Client.Was_Resumed (Cli)
+                and then State (Srv) = Error_State);
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+   end;
+
+   ---------------------------------------------------------------------------
+   --  18. Round 7 M3: Incoherent server mTLS config (Require without Request)
+   --      fails closed at Configure time.
+   ---------------------------------------------------------------------------
+   declare
+      S_Cfg : Config;
+      Srv   : Server_Session;
+   begin
+      S_Cfg.Versions := TLS_1_3_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.Skip_Verify := True;
+      S_Cfg.Request_Client_Cert := False;
+      S_Cfg.Require_Client_Cert := True;
+      Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      Check ("R7-M3: Require_Client_Cert without Request_Client_Cert fails closed at Configure",
+             State (Srv) = Error_State and then Last_Error (Srv) = Bad_Configuration);
       Drop (Srv, Test_Pool.Handshakes);
    end;
 
