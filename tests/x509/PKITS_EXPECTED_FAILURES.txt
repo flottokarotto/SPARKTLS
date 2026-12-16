@@ -1,12 +1,15 @@
-# NIST PKITS expected failures -- 60 cases, snapshot 2026-09-10.
+# NIST PKITS expected failures -- 53 cases, updated 2026-12-15 (X509-H2).
 #
 # Run: python3 tests/x509/pkits_runner.py <pkits-dir> bin/tests/x509_validate --expected tests/x509/PKITS_EXPECTED_FAILURES.txt
 # Revocation (4.4/4.14/4.15): only reason partitions, indirect CRLs / cRLIssuer and delta CRLs
 # remain -- deliberately unsupported (ledger 2026-09-09). Name constraints (4.13): directoryName,
 # rfc822Name and URI forms + constraints inherited down the path implemented 2026-09-10: all 38 pass.
+# X509-H2 (2026-12-15): unimplemented critical policy extensions (policyConstraints,
+# policyMappings, certificatePolicies, inhibitAnyPolicy) now fail closed per RFC 5280 §4.2,
+# turning all 14 formerly-accepted Invalid 4.9/4.10/4.11 cases into PASS and moving the 7 Valid
+# critical PolicyConstraints cases (4.9.1/2/4/6, 4.11.2/4/7) to expected failures alongside 4.12.
 # Everything else is certificate-path policy outside revocation:
-# 4.8/4.9/4.10/4.11/4.12 certificate policies & mappings (incl. the six 'Invalid Self-Issued ...'
-# cases that only appeared once revocation stopped masking them), 4.1 DSA, 4.2.4
+# 4.8/4.9/4.10/4.11/4.12 certificate policies & mappings, 4.1 DSA, 4.2.4
 # GeneralizedTime-before-2050 (we are stricter than PKITS here).
 4.1.4 Valid DSA Signatures Test4
 4.1.5 Valid DSA Parameter Inheritance Test5
@@ -28,16 +31,14 @@
 4.8.14 AnyPolicy Test14 (Subpart 1)
 4.8.18 User Notice Qualifier Test18 (Subpart 2)
 4.8.18 User Notice Qualifier Test18 (Subpart 1)
-4.9.3 Invalid RequireExplicitPolicy Test3
-4.9.5 Invalid RequireExplicitPolicy Test5
-4.9.7 Invalid Self-Issued requireExplicitPolicy Test7
-4.9.8 Invalid Self-Issued requireExplicitPolicy Test8
+4.9.1 Valid RequireExplicitPolicy Test1
+4.9.2 Valid RequireExplicitPolicy Test2
+4.9.4 Valid RequireExplicitPolicy Test4
+4.9.6 Valid Self-Issued requireExplicitPolicy Test6
 4.10.1 Valid Policy Mapping Test1 (Subpart 1)
 4.10.3 Valid Policy Mapping Test3 (Subpart 2)
 4.10.5 Valid Policy Mapping Test5 (Subpart 1)
 4.10.6 Valid Policy Mapping Test6 (Subpart 1)
-4.10.7 Invalid Mapping From anyPolicy Test7
-4.10.8 Invalid Mapping To anyPolicy Test8
 4.10.9 Valid Policy Mapping Test9
 4.10.11 Valid Policy Mapping Test11
 4.10.12 Valid Policy Mapping Test12 (Subpart 2)
@@ -45,14 +46,9 @@
 4.10.13 Valid Policy Mapping Test13 (Subpart 2)
 4.10.13 Valid Policy Mapping Test13 (Subpart 1)
 4.10.14 Valid Policy Mapping Test14
-4.11.1 Invalid inhibitPolicyMapping Test1
-4.11.3 Invalid inhibitPolicyMapping Test3
-4.11.5 Invalid inhibitPolicyMapping Test5
-4.11.6 Invalid inhibitPolicyMapping Test6
-4.11.8 Invalid Self-Issued inhibitPolicyMapping Test8
-4.11.9 Invalid Self-Issued inhibitPolicyMapping Test9
-4.11.10 Invalid Self-Issued inhibitPolicyMapping Test10
-4.11.11 Invalid Self-Issued inhibitPolicyMapping Test11
+4.11.2 Valid inhibitPolicyMapping Test2
+4.11.4 Valid inhibitPolicyMapping Test4
+4.11.7 Valid Self-Issued inhibitPolicyMapping Test7
 4.12.2 Valid inhibitAnyPolicy Test2
 4.12.3 inhibitAnyPolicy Test3 (Subpart 1)
 4.12.7 Valid Self-Issued inhibitAnyPolicy Test7
