@@ -34,8 +34,7 @@ package body CLI_Random is
       if not OK or else Output'Length = 0 then
          return;
       end if;
-      SPARKTLS.RBG.Random (Buf);
-      OK := (for some B of Buf => Integer (B) /= 0);   --  all zero: the generator failed
+      SPARKTLS.RBG.Random (Buf, OK);
       if not OK then
          return;
       end if;
