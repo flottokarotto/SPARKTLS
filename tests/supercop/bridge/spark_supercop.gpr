@@ -29,7 +29,8 @@ library project Spark_Supercop is
       when "native" =>
          Mode_Switches := ("-O3", "-gnatn", "-fno-tree-vrp", "-march=native", "-mtune=native");
       when "timecop" =>
-         Mode_Switches := ("-O2", "-g", "-fno-tree-vrp", "-march=x86-64-v2", "-fno-tree-vectorize");
+         Mode_Switches := ("-O2", "-g", "-fno-tree-vrp", "-march=x86-64-v2",
+                           "-fno-tree-vectorize", "-fstrub=disable");
    end case;
 
    package Compiler is

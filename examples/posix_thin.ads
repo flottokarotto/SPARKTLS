@@ -3,6 +3,7 @@
 
 with System;
 with Interfaces.C;       use Interfaces.C;
+with POSIX_Epoll_Layout;
 
 package POSIX_Thin is
    pragma Preelaborate;
@@ -58,16 +59,24 @@ package POSIX_Thin is
    end record;
    pragma Convention (C, Epoll_Data);
 
-   --  On x86_64 glibc, struct epoll_event is __attribute__((packed))
-   --  so the total size is 12 bytes (4 events + 8 data), not 16.
+   --  Linux struct epoll_event has __attribute__((packed)) ONLY on x86_64
+   --  (12 bytes: events at 0..3, data at 4..11). On aarch64 and every other
+   --  64-bit Linux architecture it is naturally aligned (16 bytes: events
+   --  at 0..3, 4-byte pad at 4..7, data at 8..15).
    type Epoll_Event is record
       Events : unsigned := 0;
       Data   : Epoll_Data;
    end record;
+   for Epoll_Event use record
+      Events at 0                              range 0 .. 31;
+      Data   at POSIX_Epoll_Layout.Data_Offset range 0 .. 63;
+   end record;
+   for Epoll_Event'Size      use POSIX_Epoll_Layout.Event_Bytes * 8;
+   for Epoll_Event'Alignment use POSIX_Epoll_Layout.Event_Align;
    pragma Convention (C, Epoll_Event);
-   pragma Pack (Epoll_Event);
 
    type Epoll_Event_Array is array (Natural range <>) of Epoll_Event;
+   for Epoll_Event_Array'Component_Size use POSIX_Epoll_Layout.Event_Bytes * 8;
    pragma Convention (C, Epoll_Event_Array);
 
    --  Socket functions

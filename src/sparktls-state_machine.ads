@@ -198,6 +198,22 @@ is
      Pre    => From in Idle | Connected | Closing | Closed | Error_State,
      Post   => not Step (From, Ev_Change_Cipher_Spec, Level, Ctx).Allowed;
 
+   --  RFC 8446 Appendix D.4 / RFC 5246 7.1 (TLS-FUZZ-1): ChangeCipherSpec is
+   --  strictly rejected before version negotiation (ClientHello / first
+   --  ServerHello or HelloRetryRequest). In Wait_Server_Hello and
+   --  Wait_Client_Hello_Retry, CCS is allowed ONLY after an HRR in TLS 1.3.
+   procedure Lemma_No_Pre_Negotiation_CCS
+     (From  : Connection_State;
+      Level : Encryption_Level;
+      Ctx   : Transition_Context)
+   with
+     Ghost,
+     Global => null,
+     Pre    => From in Idle | Client_Hello_Sent | Wait_Client_Hello
+               or else (From in Wait_Server_Hello | Wait_Client_Hello_Retry
+                        and then (Ctx.Version /= TLS_1_3 or else not Ctx.HRR_Done)),
+     Post   => not Step (From, Ev_Change_Cipher_Spec, Level, Ctx).Allowed;
+
    --  Authentication ordering: no pre-Finished state can ever jump directly
    --  into Connected. Only Ev_Finished from a Finished-waiting/sent state
    --  establishes Connected.

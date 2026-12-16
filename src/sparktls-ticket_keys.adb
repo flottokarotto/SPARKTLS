@@ -186,12 +186,6 @@ is
          R.Keys := Next_Keys;
       end;
 
-      pragma Warnings (GNATprove, Off, "statement has no effect");
-      pragma Warnings (GNATprove, Off, "*is set by*");
-      Sanitize (ID_Norm);
-      Sanitize (TEK_Norm);
-      pragma Warnings (GNATprove, On, "*is set by*");
-      pragma Warnings (GNATprove, On, "statement has no effect");
    end Do_Rotate;
 
    procedure Do_Retire
@@ -531,12 +525,6 @@ is
          Cache.Rotate (Key_ID, TEK, Now);
       end if;
 
-      pragma Warnings (GNATprove, Off, "statement has no effect");
-      pragma Warnings (GNATprove, Off, "*is set by*");
-      Sanitize (Key_ID);
-      Sanitize (TEK);
-      pragma Warnings (GNATprove, On, "*is set by*");
-      pragma Warnings (GNATprove, On, "statement has no effect");
    end Initialize;
 
    --  Rotate if the active key has aged past Interval. Key generation runs
@@ -579,12 +567,6 @@ is
          end if;
       end if;
 
-      pragma Warnings (GNATprove, Off, "statement has no effect");
-      pragma Warnings (GNATprove, Off, "*is set by*");
-      Sanitize (Key_ID);
-      Sanitize (TEK);
-      pragma Warnings (GNATprove, On, "*is set by*");
-      pragma Warnings (GNATprove, On, "statement has no effect");
    end Maybe_Rotate;
 
    ----------------------------------------------------------------------

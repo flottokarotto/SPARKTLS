@@ -330,6 +330,21 @@ nix develop --command bash ci/prove.sh -u sparktls-client.adb   # one unit
 `cli/` directory holds `sparktls_cli`, a development tool for generating
 keys, certificates and CSRs and for inspecting and verifying chains.
 
+### Process Duplication (`fork()` and VM Snapshots)
+
+The core library is 100% OS-independent SPARK with zero POSIX/C `fork()` hooks.
+If an application calls `fork()` (or restores a VM snapshot), duplicating an
+already-instantiated `SPARKTLS.RBG` state would cause parent and child to
+produce identical random streams. Applications using `fork()` MUST follow one
+of these lifecycle rules:
+
+1. **Recommended:** Call `SPARKTLS.Initialize` **after** `fork()` in each child
+   process, never before.
+2. **Pre-forked parent:** Call `SPARKTLS.RBG.Shutdown` before `fork()` (when no
+   other threads are drawing), then call `SPARKTLS.Initialize` in the parent and
+   child afterward; or call `SPARKTLS.RBG.Reseed` in the child (and after any VM
+   snapshot restore) before drawing any random bytes or starting a handshake.
+
 ## Acknowledgements
 
 Thank you to Chris Allen ([@bitemyapp](https://github.com/bitemyapp)) for a

@@ -10,6 +10,8 @@
 --    [ secret (48) | secret_len (1) | suite (2) | created_at_u64 (8)
 --    | flags (1) | age_add_u32 (4) | sni_hash (32) | peer_sig_scheme (2)
 --    | pq_info (1) | sid_len (1) | sid (0..32) ]
+--    pq_info byte: bits 0..1 = PQ_Auth, bits 2..3 = Client_PQ_Auth,
+--                  bits 4..7 = Client_Sig_Scheme (Maybe_Sig_Scheme'Pos 0..12).
 --    flags byte: bit0 = client_auth, bit1 = extended_master_secret,
 --                bit2 = kind (0 = TLS 1.2, 1 = TLS 1.3),
 --                bit3 = across_names (ticket may resume under another SNI).
@@ -82,9 +84,10 @@ is
       SNI_Hash        : Bytes_32 := (others => 0);  --  SHA-256(server_name), 0 if none
       --  PQ authentication provenance sealed under AEAD so PSK resumption
       --  cannot bypass PQ_Required / PQ_Pure_Only or lose auth metadata.
-      Peer_Sig_Scheme : Maybe_Sig_Scheme := Scheme_None;
-      PQ_Auth         : PQ_Auth_Level := PQ_Auth_None;
-      Client_PQ_Auth  : PQ_Auth_Level := PQ_Auth_None;
+      Peer_Sig_Scheme   : Maybe_Sig_Scheme := Scheme_None;
+      Client_Sig_Scheme : Maybe_Sig_Scheme := Scheme_None;
+      PQ_Auth           : PQ_Auth_Level := PQ_Auth_None;
+      Client_PQ_Auth    : PQ_Auth_Level := PQ_Auth_None;
       SID_Len         : N32 := 0;                    --  0 .. 32 (1.2 only)
       SID             : Bytes_32 := (others => 0);
    end record;
@@ -119,6 +122,9 @@ is
        and then Plain.Secret_Len in 32 | 48
        and then (if Plain.Kind = Kind_TLS12 then Plain.Secret_Len = 48),
      Post => Ticket_Len in 1 .. Max_Ticket_Wire_Len;
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Encrypt_Ticket, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
    --  Decrypt a wire-format ticket. Looks up the Key_ID against
    --  Keys (linear scan over up to TLS12_Max_Keys entries), then
@@ -178,5 +184,8 @@ is
           and then Now - Plain.Created_At <= Unsigned_64 (Max_Age)
         else
           Ticket_Plain_Zeroed (Plain));
+   pragma Warnings (GNATprove, Off, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
+   pragma Machine_Attribute (Decrypt_Ticket, "strub", "internal");
+   pragma Warnings (GNATprove, On, "pragma ""MACHINE_ATTRIBUTE"" ignored*");
 
 end SPARKTLS.Tickets;

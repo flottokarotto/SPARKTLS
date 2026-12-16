@@ -33,7 +33,7 @@ echo "Rebuilding library + harnesses in ctgrind mode..."
 #  Capture rather than discard: a silent "Rebuild failed" is
 #  undiagnosable in CI, where the tree differs from a dev box.
 build_log="$(mktemp)"
-( cd "$DIR" && SPARKTLSCRYPTO_BUILD_MODE=ctgrind SPARKMLDSA_BUILD_MODE=ctgrind alr -n --no-tty build ) >"$build_log" 2>&1
+( cd "$DIR" && SPARKTLS_BUILD_MODE=ctgrind SPARKTLSCRYPTO_BUILD_MODE=ctgrind SPARKMLDSA_BUILD_MODE=ctgrind SPARKMLKEM_BUILD_MODE=ctgrind alr -n --no-tty build ) >"$build_log" 2>&1
 build_status=$?
 if [ "$build_status" -ne 0 ]; then
   echo "Rebuild failed; aborting. Build output:"
@@ -168,14 +168,15 @@ run_one ct_rsa_sign_plain    0  || fail=1
 #  and :1291) are unchanged. SPARKTLSCrypto's own ctgrind lane carries
 #  the same classification.
 run_one ct_rsa_sign_crt      2 exact || fail=1
-#  ct_mldsa: exactly SEVEN classified sites in ML-DSA-65 signing
+#  ct_mldsa: exactly SIX classified sites in ML-DSA-65 signing
 #  (zero in NTT/Decompose/BitUnpack/ExpandMask/Pack_Z):
 #    1-2. Prepare_Sign_Key / Sign_Mu: SK_Decode range-check flag SK_OK
-#    3-4. SampleInBall: Fisher-Yates shuffle driven by challenge C_Tilde
-#    5-6. Sign_Mu Reject1 / Reject2: FIPS 204 Alg 7 rejection checks
-#    7.   HintBitPack: packs the public hint vector h after acceptance
+#    3.   SampleInBall: rejection bound check (J > I) driven by challenge C_Tilde
+#         (index-free constant-time scan eliminated the old 4th site in DSA-M1)
+#    4-5. Sign_Mu Reject1 / Reject2: FIPS 204 Alg 7 rejection checks
+#    6.   HintBitPack: packs the public hint vector h after acceptance
 #  dudect_mldsa statistically enforces constant-time per-iteration arithmetic.
-run_one ct_mldsa             7 exact || fail=1
+run_one ct_mldsa             6 exact || fail=1
 
 echo ""
 if [ "$fail" -eq 0 ]; then
@@ -189,13 +190,13 @@ fi
 #  Restore the regular optimize build so subsequent bench / unit-test
 #  runs see the AVX-512 codegen they expect.
 echo "Restoring optimize build..."
-( cd "$DIR" && SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
-( cd "$REPO" && SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
+( cd "$DIR" && SPARKTLS_BUILD_MODE=optimize SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize SPARKMLKEM_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
+( cd "$REPO" && SPARKTLS_BUILD_MODE=optimize SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize SPARKMLKEM_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
 ( cd "$REPO/tests/unit" && \
-  SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
+  SPARKTLS_BUILD_MODE=optimize SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize SPARKMLKEM_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
 ( cd "$REPO/examples" && \
-  SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
+  SPARKTLS_BUILD_MODE=optimize SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize SPARKMLKEM_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
 ( cd "$REPO/cli" && \
-  SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
+  SPARKTLS_BUILD_MODE=optimize SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize SPARKMLKEM_BUILD_MODE=optimize alr -n --no-tty build >/dev/null 2>&1 )
 
 exit "$rc"

@@ -490,6 +490,57 @@ begin
          Check ("r2-F4: local CRL store still evaluated when OCSP staple is Good",
                 V = Fail_No_Evidence);
       end;
+
+      --  TLS-M6: malformed/tampered stapled OCSP response MUST fail closed
+      --  even under Soft_Fail (Soft_Fail is for absent evidence, not forged/corrupt).
+      declare
+         Bad_Stap : X509.Byte_Seq (Stap_Buf'Range) := (others => 0);
+      begin
+         Bad_Stap (0 .. OCSP_Good'Last) := OCSP_Good;
+         Bad_Stap (40) := Bad_Stap (40) xor 16#01#;
+         Evaluate
+           (Policy => Soft_Fail, Staple_Asked => True, Allow_SHA1 => True,
+            Skew_Seconds => Skew, CRLs => null, Now => Now,
+            Leaf_DER => Good_DER, Leaf => Good_C,
+            Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+            Stapled => Bad_Stap, Stapled_Len => OCSP_Good'Length,
+            Stapled_Too_Big => False, Verdict => V);
+         Check ("TLS-M6: tampered OCSP staple rejected under Soft_Fail (Fail_Bad_Status)",
+                V = Fail_Bad_Status);
+      end;
+
+      --  TLS-M6: delegated OCSP responder WITHOUT ocsp-nocheck under Hard_Fail:
+      --  must fail closed when CRLs=null, and succeed when a valid CRL confirms
+      --  the delegate is not revoked.
+      declare
+         OCSP_Del_Chk : constant X509.Byte_Seq := Load ("ocsp_good_delegated_checkable.der");
+         Del_Stap     : X509.Byte_Seq (Stap_Buf'Range) := (others => 0);
+         CRL_Empty    : constant X509.Byte_Seq := Load ("crl_empty.der");
+         Store_OK     : aliased CRL_Store;
+         Add_OK       : Boolean;
+      begin
+         Del_Stap (0 .. OCSP_Del_Chk'Last) := OCSP_Del_Chk;
+         Evaluate
+           (Policy => Hard_Fail, Staple_Asked => True, Allow_SHA1 => True,
+            Skew_Seconds => Skew, CRLs => null, Now => Now,
+            Leaf_DER => Good_DER, Leaf => Good_C,
+            Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+            Stapled => Del_Stap, Stapled_Len => OCSP_Del_Chk'Length,
+            Stapled_Too_Big => False, Verdict => V);
+         Check ("TLS-M6: delegated OCSP without ocsp-nocheck rejected under Hard_Fail when CRLs=null",
+                V /= Proceed);
+
+         Add_CRL (Store_OK, new X509.Byte_Seq'(CRL_Empty), Add_OK);
+         Evaluate
+           (Policy => Hard_Fail, Staple_Asked => True, Allow_SHA1 => True,
+            Skew_Seconds => Skew, CRLs => Store_OK'Unchecked_Access, Now => Now,
+            Leaf_DER => Good_DER, Leaf => Good_C,
+            Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+            Stapled => Del_Stap, Stapled_Len => OCSP_Del_Chk'Length,
+            Stapled_Too_Big => False, Verdict => V);
+         Check ("TLS-M6: delegated OCSP without ocsp-nocheck accepted under Hard_Fail with confirming CRL",
+                V = Proceed);
+      end;
    end;
 
    Put_Line ("Revocation:" & Pass'Image & " passed," & Fail'Image & " failed");

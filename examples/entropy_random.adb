@@ -36,11 +36,15 @@ package body Entropy_Random is
    end Init;
 
    procedure Random (Output : out SPARKNaCl.Byte_Seq) is
+      OK : Boolean;
    begin
       if SPARKTLS.RBG.Status /= SPARKTLS.RBG.Ready then
          Init;
       end if;
-      SPARKTLS.RBG.Random (Output);
+      SPARKTLS.RBG.Random (Output, OK);
+      if not OK then
+         Output := (others => 0);
+      end if;
    end Random;
 
 end Entropy_Random;

@@ -49,15 +49,19 @@ is
            else Reject),
 
         when Ev_Change_Cipher_Spec =>
-          --  RFC 8446 D.4: middlebox compatibility CCS during handshake only.
-          (if From in Client_Hello_Sent
-                    | Wait_Server_Hello
-                    | Wait_Encrypted_Extensions
-                    | Wait_Certificate_Request
-                    | Wait_Certificate
-                    | Wait_Certificate_Verify
-                    | Wait_Server_Finished
-             and then Level in Level_Initial | Level_Handshake
+          --  RFC 8446 D.4 (TLS-FUZZ-1): server middlebox compatibility CCS is
+          --  ONLY legal after HelloRetryRequest (Wait_Server_Hello with
+          --  HRR_Done at Level_Initial) or after ServerHello (Level_Handshake).
+          --  NEVER before the first ServerHello/HRR.
+          (if (From = Wait_Server_Hello
+               and then Level = Level_Initial
+               and then Ctx.HRR_Done)
+             or else (From in Wait_Encrypted_Extensions
+                            | Wait_Certificate_Request
+                            | Wait_Certificate
+                            | Wait_Certificate_Verify
+                            | Wait_Server_Finished
+                      and then Level = Level_Handshake)
            then Allow (From, Level)
            else Reject),
 
@@ -158,13 +162,17 @@ is
            else Reject),
 
         when Ev_Change_Cipher_Spec =>
-          --  RFC 8446 D.4: client middlebox CCS before client Finished.
-          (if From in Wait_Client_Hello_Retry
-                    | Server_Hello_Sent
-                    | Wait_Client_Certificate
-                    | Wait_Client_Cert_Verify
-                    | Wait_Client_Finished
-             and then Level in Level_Initial | Level_Handshake
+          --  RFC 8446 D.4: client middlebox CCS is ONLY legal after HRR
+          --  (Wait_Client_Hello_Retry with HRR_Done at Level_Initial) or after
+          --  ServerHello (Level_Handshake) before client Finished.
+          (if (From = Wait_Client_Hello_Retry
+               and then Level = Level_Initial
+               and then Ctx.HRR_Done)
+             or else (From in Server_Hello_Sent
+                            | Wait_Client_Certificate
+                            | Wait_Client_Cert_Verify
+                            | Wait_Client_Finished
+                      and then Level = Level_Handshake)
            then Allow (From, Level)
            else Reject),
 
@@ -506,6 +514,16 @@ is
    begin
       null;
    end Lemma_CCS_Only_In_Handshake;
+
+   procedure Lemma_No_Pre_Negotiation_CCS
+     (From  : Connection_State;
+      Level : Encryption_Level;
+      Ctx   : Transition_Context)
+   is
+      pragma Unreferenced (From, Level, Ctx);
+   begin
+      null;
+   end Lemma_No_Pre_Negotiation_CCS;
 
    procedure Lemma_No_Direct_Jump_To_Connected
      (From  : Connection_State;

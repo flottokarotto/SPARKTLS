@@ -263,6 +263,35 @@ begin
              and then SPARKTLS.Test_Support.Has_Handshake_Context (S_Mismatch)
              and then not SPARKTLS.Test_Support.PSK_Offered (S_Mismatch)
              and then not Has_PSK);
+      Drop (S_Mismatch, Test_Pool.Handshakes);
+   end;
+
+   --  TLS-H1: server-asserted resumption_across_names flag MUST NOT bypass
+   --  Same_Hostname verification on the client because Session_Ticket does not
+   --  retain the original peer certificate SANs.
+   declare
+      S_Across   : Client_Session;
+      Cfg_Across : Config := Cfg;
+      Net        : Byte_Seq (0 .. 16383);
+      Drained    : N32;
+      Has_PSK    : Boolean := False;
+   begin
+      Cfg_Across.Resume_Ticket.Server_Name := SPARKTLS.To_Name ("attacker.example");
+      Cfg_Across.Resume_Ticket.Resumption_Across_Names := True;
+      Cfg_Across.Server_Name := SPARKTLS.To_Name ("victim.example");
+      Cfg_Across.Skip_Verify := True;
+
+      S_Across := SPARKTLS.Client.Configure (Cfg_Across, Test_Pool.Handshakes);
+      Drain_Ciphertext (S_Across, Net, Drained);
+      if Drained > 5 then
+         Has_PSK := Find_Ext (Net (5 .. Drained - 1), 16#0029#) /= Not_Found;
+      end if;
+      Check ("TLS-H1: resumption_across_names does not bypass hostname check",
+             not SPARKTLS.Client.Get_Session_Ticket (S_Across).Valid
+             and then SPARKTLS.Test_Support.Has_Handshake_Context (S_Across)
+             and then not SPARKTLS.Test_Support.PSK_Offered (S_Across)
+             and then not Has_PSK);
+      Drop (S_Across, Test_Pool.Handshakes);
    end;
 
    --  0-RTT is intentionally not supported (see Cfg.Resume_Ticket

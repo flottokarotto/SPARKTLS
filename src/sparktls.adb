@@ -128,16 +128,25 @@ is
          (if Role = Role_Client then
             Auth.PSK_Resumed
             or else (Auth.Cert_Verify_Valid
-                     and then (Auth.Cert_Chain_Verified or else Skip_Verify))
+                     and then (Skip_Verify
+                               or else (Auth.Cert_Chain_Verified
+                                        and then Auth.Revocation_Checked
+                                        and then Auth.Verify_Peer_OK)))
           else
             (if Req_Client then
                (Auth.PSK_Resumed and then Auth.Resumed_Client_Auth)
                or else (Auth.Client_Cert_Verify_OK
-                        and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify)))
+                        and then (Skip_Verify
+                                  or else (Auth.Client_Cert_Chain_Valid
+                                           and then Auth.Revocation_Checked
+                                           and then Auth.Verify_Peer_OK))))
             and then
               (if Auth.Client_Cert_Presented then
                  Auth.Client_Cert_Verify_OK
-                 and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify))));
+                 and then (Skip_Verify
+                           or else (Auth.Client_Cert_Chain_Valid
+                                    and then Auth.Revocation_Checked
+                                    and then Auth.Verify_Peer_OK)))));
 
    procedure Lemma_Auth_Invariant_Held
      (Role        : TLS_Role;
@@ -284,6 +293,11 @@ is
          Set_State (S, Connected);
          OK := True;
       else
+         --  Fail closed: discard any queued flight/NST records so no
+         --  application-level messages escape if Connected commit fails.
+         Abort_Flight (S);
+         S.Output.Read_Pos := 0;
+         S.Output.Write_Pos := 0;
          Enter_Error_State (S, Internal_Error);
          OK := False;
       end if;
@@ -627,22 +641,6 @@ is
       Flush_Pending_Key_Update (S);
    end Request_Key_Update;
 
-   procedure Drop (S : in out Session; Pool : in out Handshake_Pool) is
-   begin
-      --  A slot outside Pool belongs to another pool, which is not ours to
-      --  free; the session is scrubbed and closed all the same.
-      if S.Slot /= No_Slot and then S.Slot <= Pool.Size then
-         SPARKTLS.HS_Pool.Release (Pool, S.Slot);
-      end if;
-      S.Slot := No_Slot;
-      Set_State (S, Closed);
-      --  Always scrub S.HC regardless of whether a pool slot was attached
-      --  (e.g. a configured/errored session with resume tickets).
-      Scrub_Handshake_Context (S.HC);
-      Sanitize_Keys (S);
-      Scrub_Ticket_Secrets (S);
-   end Drop;
-
    procedure Write_Plaintext (S : in out Session; Plaintext : in Byte_Seq; Bytes_Written : out N32)
    is
       --  RFC 8446 5.1 caps a single TLS record at 2^14 bytes of
@@ -930,15 +928,62 @@ is
    function Session_HC_Secrets_Zeroed (S : Session) return Boolean
    is (Handshake_Context_Secrets_Zeroed (S.HC));
 
-   function Error_State_Scrubbed (S : Session) return Boolean
-   is (Session_Secrets_Zeroed (S)
-       and then Tickets_Zeroed (S)
-       and then Handshake_Context_Secrets_Zeroed (S.HC));
+   function Error_Secrets_Scrubbed_Held
+     (Client_App             : Traffic_Keys;
+      Server_App             : Traffic_Keys;
+      Write_GCM              : SPARKTLSCrypto.AES_GCM.Prepared_Key;
+      Client_App_Secret      : Bytes_48;
+      Server_App_Secret      : Bytes_48;
+      App_Secret_Len         : N32;
+      Res_Master             : Bytes_48;
+      Res_Master_Len         : N32;
+      Exporter_Secret        : Bytes_48;
+      Exporter_Secret_Len    : N32;
+      Exporter_Client_Random : Bytes_32;
+      Exporter_Server_Random : Bytes_32;
+      Client_IV_12           : Bytes_12;
+      Server_IV_12           : Bytes_12;
+      App_Data               : Byte_Seq;
+      App_Data_Len           : N32;
+      Post_HS                : Post_HS_Reasm.Buffer;
+      Ticket                 : Session_Ticket;
+      TLS12_New_Ticket       : Session_Ticket_12;
+      HC                     : Handshake_Context) return Boolean
+   is (Traffic_Keys_Zeroed (Client_App)
+       and Traffic_Keys_Zeroed (Server_App)
+       and not SPARKTLSCrypto.AES_GCM.Is_Prepared (Write_GCM)
+       and Client_App_Secret = Bytes_48'(others => 0)
+       and Server_App_Secret = Bytes_48'(others => 0)
+       and App_Secret_Len = 0
+       and Res_Master = Bytes_48'(others => 0)
+       and Res_Master_Len = 0
+       and Exporter_Secret = Bytes_48'(others => 0)
+       and Exporter_Secret_Len = 0
+       and Exporter_Client_Random = Bytes_32'(others => 0)
+       and Exporter_Server_Random = Bytes_32'(others => 0)
+       and Client_IV_12 = Bytes_12'(others => 0)
+       and Server_IV_12 = Bytes_12'(others => 0)
+       and App_Data = Byte_Seq'(0 .. Max_Record_Plaintext - 1 => 0)
+       and App_Data_Len = 0
+       and Post_HS_Reasm.Used (Post_HS) = 0
+       and not Ticket.Valid
+       and Ticket.PSK = Bytes_48'(others => 0)
+       and Ticket.PSK_Len = 0
+       and Ticket.Ticket_Len = 0
+       and not TLS12_New_Ticket.Valid
+       and TLS12_New_Ticket.Master_Secret = Bytes_48'(others => 0)
+       and TLS12_New_Ticket.Ticket_Len = 0
+       and Handshake_Context_Secrets_Zeroed (HC));
 
    procedure Lemma_Error_State_Scrubbed (S : Session) is
    begin
       null;
    end Lemma_Error_State_Scrubbed;
+
+   procedure Lemma_Error_State_Scrubbed_Fields (S : Session) is
+   begin
+      null;
+   end Lemma_Error_State_Scrubbed_Fields;
 
    --  Zeroing bodies behind Sanitize_Keys, Scrub_Ticket_Secrets and
    --  Scrub_Handshake_Context, shared with Enter_Error_State. Their frame
@@ -1130,6 +1175,21 @@ is
       S.Last_Error := Err;
       S.State := Error_State;
    end Enter_Error_State;
+
+   procedure Drop (S : in out Session; Pool : in out Handshake_Pool) is
+   begin
+      --  A slot outside Pool belongs to another pool, which is not ours to
+      --  free; the session is scrubbed and closed all the same.
+      if S.Slot /= No_Slot and then S.Slot <= Pool.Size then
+         SPARKTLS.HS_Pool.Release (Pool, S.Slot);
+      end if;
+      S.Slot := No_Slot;
+      Zero_Keys (S);
+      Zero_Ticket_Secrets (S);
+      Zero_Handshake_Context (S.HC);
+      S.Auth := (others => <>);
+      S.State := Closed;
+   end Drop;
 
    ----------------------------------------------------------------------------
    --  RFC 8446 4.2 extension policy table
@@ -1553,12 +1613,6 @@ is
                   Context         => Empty_Ctx);
             end if;
             Output := Byte_Seq (Tmp);
-            pragma Warnings (GNATprove, Off, "statement has no effect");
-            pragma Warnings (GNATprove, Off, "*is set by*");
-            Tmp := (others => 0);
-            pragma Inspection_Point (Tmp);
-            pragma Warnings (GNATprove, On, "*is set by*");
-            pragma Warnings (GNATprove, On, "statement has no effect");
             OK := True;
          end;
       elsif S.Exporter_Secret_Len = 32 then
@@ -1580,12 +1634,6 @@ is
                   Context         => Empty_Ctx);
             end if;
             Output := Byte_Seq (Tmp);
-            pragma Warnings (GNATprove, Off, "statement has no effect");
-            pragma Warnings (GNATprove, Off, "*is set by*");
-            Tmp := (others => 0);
-            pragma Inspection_Point (Tmp);
-            pragma Warnings (GNATprove, On, "*is set by*");
-            pragma Warnings (GNATprove, On, "statement has no effect");
             OK := True;
          end;
       end if;
@@ -1872,13 +1920,11 @@ is
       Total : constant N32 := N32 (CA_Names'Length);
       Pos   : N32 := 0;
    begin
-      if Total < 2 then
+      if Total < 4 then
          return False;
       end if;
-      --  Tolerate the outer list length (the wire extension body form).
-      if N32 (CA_Names (CA_Names'First)) * 256 + N32 (CA_Names (CA_Names'First + 1)) = Total - 2 then
-         Pos := 2;
-      end if;
+      --  Unambiguous RFC 8446 / RFC 5246 sequence of [DN_Len(2) || DER_DN]*
+      --  (outer list length is already stripped by all wire parsers; TLS-R6-M2).
       while Pos + 2 <= Total loop
          pragma Loop_Invariant (Pos <= Total);
          pragma Loop_Variant (Increases => Pos);

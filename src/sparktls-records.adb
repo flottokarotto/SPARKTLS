@@ -595,7 +595,7 @@ is
             declare
                Key : constant ChaCha20_Key := SPARKNaCl.Core.Construct (Keys.Key);
             begin
-               SPARKNaCl.Secretbox.Open
+               SPARKTLSCrypto.ChaCha20_Poly1305.Decrypt
                  (M      => Decrypted,
                   Status => Valid,
                   Tag    => Tag,

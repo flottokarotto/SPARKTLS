@@ -47,8 +47,27 @@ VERIFY_REF="${VERIFY_REF:-1}"
 mkdir -p "$CACHE"
 
 # 1. Build Ada C-ABI bridge and bundle all static archives into one .a
+# In timecop (Valgrind) mode, build all SPARK crypto crates with Build_Mode=ctgrind
+# so GCC -fstrub=disable avoids __strub_leave below-SP writes that Valgrind flags
+# as invalid stack writes, and keeps codegen on a Valgrind-safe scalar baseline.
 echo "=== [1/5] Building spark_supercop Ada bridge (mode=$BRIDGE_MODE) ==="
-( cd "$BRIDGE" && SPARK_SUPERCOP_MODE="$BRIDGE_MODE" alr -n --no-tty build --release )
+if [ "$BRIDGE_MODE" = "timecop" ]; then
+  ( cd "$BRIDGE" && \
+    SPARK_SUPERCOP_MODE=timecop \
+    SPARKTLS_BUILD_MODE=ctgrind \
+    SPARKTLSCRYPTO_BUILD_MODE=ctgrind \
+    SPARKMLKEM_BUILD_MODE=ctgrind \
+    SPARKMLDSA_BUILD_MODE=ctgrind \
+    alr -n --no-tty build --release )
+else
+  ( cd "$BRIDGE" && \
+    SPARK_SUPERCOP_MODE=native \
+    SPARKTLS_BUILD_MODE=optimize \
+    SPARKTLSCRYPTO_BUILD_MODE=optimize \
+    SPARKMLKEM_BUILD_MODE=optimize \
+    SPARKMLDSA_BUILD_MODE=optimize \
+    alr -n --no-tty build --release )
+fi
 
 BUNDLE="$WORK/libspark_supercop_all.a"
 eval "$(cd "$BRIDGE" && alr exec -- sh -c '
@@ -96,19 +115,18 @@ LIBS=("$BRIDGE_LIB")
 IFS=':' read -ra GPR_DIRS <<< "$GPR_PATH"
 for d in "${GPR_DIRS[@]}"; do
   [ -d "$d/lib" ] || continue
+  CRYPTO_SUBDIR=""
+  if [ "${SPARKTLSCRYPTO_ASM:-enabled}" = "assume_bmi2_adx" ]; then
+    CRYPTO_SUBDIR="assume_bmi2_adx/"
+  fi
   for cand in \
     "$d/lib/libsparkmldsa.a" \
     "$d/lib/libsparkmlkem.a" \
-    "$d/lib/assume_bmi2_adx/libsparktlscrypto.a" \
-    "$d/lib/libsparktlscrypto.a" \
+    "$d/lib/${CRYPTO_SUBDIR}libsparktlscrypto.a" \
     "$d/lib/libSparknacl.a" \
     "$d/lib/generic_none/libkeccak.a" \
     "$d/lib/libkeccak.a"; do
     if [ -f "$cand" ]; then
-      # Avoid adding both assume_bmi2_adx and plain libsparktlscrypto.a
-      if [[ "$cand" == */lib/libsparktlscrypto.a ]] && [ -f "$d/lib/assume_bmi2_adx/libsparktlscrypto.a" ]; then
-        continue
-      fi
       LIBS+=("$cand")
     fi
   done

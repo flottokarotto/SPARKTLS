@@ -1,10 +1,17 @@
+with "config/sparktls_examples_config.gpr";
 with "../sparktls.gpr";
 with "../../sparkentropy/sparkentropy.gpr";
 with "../../sparkpiv/sparkpiv_linux.gpr";
 
 project SPARKTLS_Examples is
 
-   for Source_Dirs use (".");
+   Arch_Dir := "arch/other";
+   case Sparktls_Examples_Config.Alire_Host_Arch is
+      when "x86_64" => Arch_Dir := "arch/x86_64";
+      when others   => Arch_Dir := "arch/other";
+   end case;
+
+   for Source_Dirs use (".", Arch_Dir);
    for Object_Dir use "../bin/examples";
    for Create_Missing_Dirs use "True";
    for Main use ("tls_fetch.adb", "tls_yubikey_server.adb", "tls_web_epoll.adb",

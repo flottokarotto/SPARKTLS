@@ -130,11 +130,13 @@ procedure Test_Build_Server_Hello is
       --  reset from the deterministic source; replay it and compare.
       declare
          Expected : Byte_Seq (0 .. 31);
+         Draw_OK  : Boolean;
       begin
          Det_Random_Lib.Reset;
-         SPARKTLS.RBG.Random (Expected);
+         SPARKTLS.RBG.Random (Expected, Draw_OK);
          Check ("X25519: server_random is the generator's first draw",
-                (for all I in 0 .. 31 => HC.Server_Random (N32 (I)) = Expected (N32 (I))));
+                Draw_OK
+                and then (for all I in 0 .. 31 => HC.Server_Random (N32 (I)) = Expected (N32 (I))));
       end;
 
       --  legacy_session_id_echo length at offset 38 (4 hdr + 2 ver + 32 rnd)

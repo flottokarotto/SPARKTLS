@@ -55,7 +55,7 @@ is
           and then T.Received_At > 0
           and then Clock /= null
           and then Ticket_Satisfies_PQ_Policy (PQ_Policy, T)
-          and then (T.Resumption_Across_Names or else Same_Hostname (T.Server_Name, Server_Name))
+          and then Same_Hostname (T.Server_Name, Server_Name)
           and then (Verify_Sig_Count = 0
                     or else Sig_Scheme_In_List
                               (T.Peer_Sig_Scheme, Verify_Sig_Algos, Verify_Sig_Count)))
@@ -87,7 +87,10 @@ is
          return;
       end if;
 
-      if not T.Resumption_Across_Names and then not Same_Hostname (T.Server_Name, Server_Name) then
+      --  TLS-H1: Never bypass Same_Hostname based solely on the server-asserted
+      --  ticket_flags resumption_across_names bit; Session_Ticket does not carry
+      --  the original peer certificate SANs required to authorize another name.
+      if not Same_Hostname (T.Server_Name, Server_Name) then
          Usable := False;
          return;
       end if;
@@ -154,6 +157,7 @@ is
                                                Is_PQ_Sig_Scheme (Cfg.Verify_Sig_Algos (J))))))
        and then (Cfg.Skip_Verify or else Cfg.Get_Time /= null)
        and then (not Cfg.Resume_Ticket.Valid or else Cfg.Get_Time /= null)
+       and then (not Cfg.TLS12_Resume_Ticket.Valid or else Cfg.Get_Time /= null)
        and then
          (Cfg.Skip_Verify
           or else (Cfg.Trust /= null and then Cfg.Get_Time /= null)
@@ -179,7 +183,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready);
 
    procedure Handle_WSH_HS_Frame
      (S      : in out Session;
@@ -203,7 +207,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready);
 
    procedure Parse_SH_From_Reasm
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
@@ -215,7 +219,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
        and then (if Result = OK and then S.State = Wait_Server_Hello
                  then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
 
@@ -228,7 +232,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
        and then (if S.State /= Error_State then not S.Ticket.Valid)
        and then (if S.State /= Error_State and then S.Version = TLS_1_2
                  then not S.HC.CCS_Received)
@@ -263,7 +267,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
        and then (if Result = OK
                  then
                    S.State = Wait_Server_Hello
@@ -297,7 +301,7 @@ is
      Post =>
        S.State not in Connected | Closing
        and then (if S.State = Error_State
-                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                 then not Has_Plaintext (S) and then Error_State_Scrubbed (S) and then Result /= Plaintext_Ready)
        and then (if Result = OK
                  then
                    S.State = Wait_Server_Hello
@@ -310,7 +314,7 @@ is
      Post =>
        (if OK
         then S.State = Client_Hello_Sent
-        else S.State = Error_State and then not Has_Plaintext (S))
+        else S.State = Error_State and then not Has_Plaintext (S) and then Error_State_Scrubbed (S))
    is
       CH_Buf  : Byte_Seq (0 .. Handshake.Client_Msgs.Max_Client_Hello - 1);
       CH_Len  : N32;
@@ -842,6 +846,7 @@ is
          end if;
 
          if S.HC.T12.Sent_Ticket_Ext
+           and then S.HC.T12.Offered_Resume_Ticket
            and then S.HC.T12.Server_Will_Issue
            and then S.HC.T12.Server_Echoed_SID
            and then S.HC.Cfg.TLS12_Resume_Ticket.Valid
@@ -876,6 +881,7 @@ is
             S.HC.T12.Resuming := True;
             S.Auth.PSK_Resumed := True;
             S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
+            S.Negotiated_Sig_Scheme := S.HC.Cfg.TLS12_Resume_Ticket.Peer_Sig_Scheme;
          end if;
          declare
             Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
@@ -1197,9 +1203,28 @@ is
                   CCS_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
                   CCS_OK  : constant Boolean :=
                     Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
+                  SM_Ctx  : constant SPARKTLS.State_Machine.Transition_Context :=
+                    (Role     => Role_Client,
+                     Version  => (if S.Version = TLS_Undetermined then TLS_1_3 else S.Version),
+                     HRR_Done => S.HC.Got_HRR,
+                     others   => <>);
+                  Next_St : Connection_State;
+                  SM_OK   : Boolean;
                begin
                   S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-                  if CCS_OK
+                  --  TLS-FUZZ-1 (RFC 8446 Appendix D.4): Route Wait_Server_Hello
+                  --  CCS through the formal State_Machine oracle so pre-HRR /
+                  --  pre-ServerHello CCS is rejected by construction.
+                  SPARKTLS.State_Machine.Guard_Transition
+                    (From       => S.State,
+                     Event      => SPARKTLS.State_Machine.Ev_Change_Cipher_Spec,
+                     Level      => S.Enc_Level,
+                     Ctx        => SM_Ctx,
+                     Reasm_Used => Used (D.Reasm),
+                     Next       => Next_St,
+                     OK         => SM_OK);
+                  if SM_OK
+                    and then CCS_OK
                     and then not S.HC.CCS_Received
                     and then Used (D.Reasm) = 0
                   then
@@ -1363,6 +1388,7 @@ is
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if S.State'Old in Closed | Error_State then S.State = S.State'Old)
        and then (if not Handled
                  then
                    S.State = S.State'Old
@@ -1531,13 +1557,17 @@ is
    procedure Release_Error_Slot
      (S : in out Session; Pool : in out Handshake_Pool; Sl : Slot_Index)
    with
-     Pre  => S.Role = Role_Client and then S.State = Error_State and then Sl <= Pool.Size,
-     Post => S.State = Error_State and then not Has_Plaintext (S)
+     Pre  =>
+       S.Role = Role_Client
+       and then S.State = Error_State
+       and then Error_State_Scrubbed (S)
+       and then Sl <= Pool.Size,
+     Post =>
+       S.State = Error_State
+       and then not Has_Plaintext (S)
+       and then Error_State_Scrubbed (S)
    is
    begin
-      Sanitize_Keys (S);
-      Scrub_Ticket_Secrets (S);
-      Scrub_Handshake_Context (S.HC);
       SPARKTLS.HS_Pool.Release (Pool, Sl);
       S.Slot := No_Slot;
    end Release_Error_Slot;
