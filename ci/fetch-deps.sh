@@ -27,19 +27,19 @@ PARENT="$(dirname "$ROOT")"
 # Pins as of 2026-09-15. Override with the environment variable to test
 # against a different revision (e.g. SPARKTLSCRYPTO_REF=master).
 SPARKX509_URL="https://github.com/docandrew/sparkx509.git"
-SPARKX509_REF="${SPARKX509_REF:-05aafe71040c003da74ca07b794c22401e8af292}"   # master 2026-12-09 (Round 3 X.509 parser/name/CRL/OCSP hardening & proofs)
+SPARKX509_REF="${SPARKX509_REF:-b12974fb66cd4c69ceca4f1d040ec4a4fc1d269c}"   # master 2026-12-15 (pre-beta hardening, bounded sub-slice DER, validate-once NameConstraints)
 
 SPARKTLSCRYPTO_URL="https://github.com/docandrew/sparktlscrypto.git"
-SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-21dc0ba18801e2507fa37fbcf3149fedc81d617a}"   # master 2026-12-09 (Round 3 anti-DSE stack scrubbing for P-384/RSA/HMAC_DRBG)
+SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-ebedc359d38490431839d0010090e6b5f0daa4de}"   # master 2026-12-15 (PR #21 portable/U128 + pre-beta hardening, -fstrub=all, aarch64 CI)
 
 
 # ML-KEM-768/1024 for hybrid & pure PQ key exchange (a library dependency).
 SPARKMLKEM_URL="https://github.com/docandrew/sparkmlkem.git"
-SPARKMLKEM_REF="${SPARKMLKEM_REF:-d9a8f03f16ac24921fbb22d975d7ba891c39aac0}"   # master 2026-09-24, PR #2 (build with -fno-tree-vrp)
+SPARKMLKEM_REF="${SPARKMLKEM_REF:-de70142b35ccedb30d7cbc2e9bd9b831319a299f}"   # master 2026-12-15 (pre-beta hardening, -fstrub=all, colibri-free proofs, aarch64 CI)
 
 # ML-DSA-44/65/87 (FIPS 204) for post-quantum TLS 1.3 signatures and certs.
 SPARKMLDSA_URL="https://github.com/docandrew/sparkmldsa.git"
-SPARKMLDSA_REF="${SPARKMLDSA_REF:-90b56b6ff5ab5b953e2fcf501417040e0fd67e25}"   # master 2026-12-03, initial pure-SPARK FIPS 204 ML-DSA-44/65/87
+SPARKMLDSA_REF="${SPARKMLDSA_REF:-49b69d33676fb87c4fd6172201ce895411d8c0b7}"   # master 2026-12-15 (pre-beta hardening, -fstrub=all, constant-time SampleInBall, aarch64 CI)
 
 #  SPARK PIV client + Linux usbfs CCID transport; the examples project
 #  (tls_yubikey_server, piv_signer) withs sparkpiv_linux.gpr. Library code
@@ -51,7 +51,7 @@ SPARKPIV_REF="${SPARKPIV_REF:-df7f05ae02f732094a4229a4c2c1cc3e6ac35b56}"   # mai
 # build fails and tls_fetch / tls_blocking_server never exist -- which the
 # integration, protocol (tlsfuzzer), realworld and benchmark suites all need.
 SPARKENTROPY_URL="https://github.com/docandrew/sparkentropy.git"
-SPARKENTROPY_REF="${SPARKENTROPY_REF:-d92938ebf6cde3074dacc89a1da50a208f57af20}"   # main 2026-09-24, PR #3 (-fno-tree-vrp guard)
+SPARKENTROPY_REF="${SPARKENTROPY_REF:-3b6bc3587919429f7c0f4a9ce485cc85c5cdaf2e}"   # main 2026-12-15 (pre-beta hardening, -fstrub=all, ENT-H1/H2/M1/M2)
 
 clone_at() {
     local url="$1" ref="$2" dir="$3"
